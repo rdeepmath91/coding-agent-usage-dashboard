@@ -1,0 +1,581 @@
+"""Codex CLI source adapter.
+
+Reads session metadata from ~/.codex/state_5.sqlite and token usage from rollout
+JSONL files. Usage is computed from timestamped token events inside the selected
+interval (not latest cumulative thread totals), with metadata-only JSONL parsing.
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import sqlite3
+from pathlib import Path
+
+from . import config
+from .config import display_path
+from .intervals import resolve_bounds
+from .pricing import estimate_cost, normalize_model, normalize_provider_model, pricing_model_resolution
+from .token_metrics import effective_token_total
+
+
+def _safe_int(value, default: int | None = 0) -> int | None:
+    if value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+_USAGE_MARKERS = (
+    '"total_token_usage"',
+    '"last_token_usage"',
+    '"thread_token_usage"',
+    '"token_usage_record"',
+    '"token_count"',
+)
+
+
+def _line_has_usage(line: str) -> bool:
+    return any(marker in line for marker in _USAGE_MARKERS)
+
+
+def _parse_ts_ms(value) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        # could be seconds or ms
+        v = int(value)
+        if v > 10_000_000_000:  # already ms
+            return v
+        if v > 0:
+            return v * 1000
+        return None
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        # numeric string
+        if raw.isdigit():
+            return _parse_ts_ms(int(raw))
+        try:
+            # ISO8601
+            dt = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            return int(dt.timestamp() * 1000)
+        except ValueError:
+            return None
+    return None
+
+
+def _extract_usage(obj: dict, payload: dict) -> tuple[dict | None, dict | None, str | None, str]:
+    """Return (cumulative_total, delta, response_id, kind)."""
+    if not isinstance(payload, dict):
+        payload = {}
+    ptype = payload.get("type") or obj.get("type") or ""
+
+    # token_usage_record: fixture writes top-level type token_usage_record with payload fields
+    if ptype == "token_usage_record" or obj.get("type") == "token_usage_record":
+        total = payload.get("thread_token_usage") or payload.get("total_token_usage")
+        delta = payload.get("usage") or payload.get("last_token_usage")
+        if not isinstance(total, dict):
+            total = None
+        if not isinstance(delta, dict):
+            delta = None
+        return total, delta, payload.get("response_id") or obj.get("response_id"), "token_usage_record"
+
+    if ptype in {"token_count", "task_complete"}:
+        info = payload.get("info")
+        if not isinstance(info, dict):
+            info = payload
+        total = info.get("total_token_usage") or info.get("thread_token_usage")
+        delta = info.get("last_token_usage") or info.get("usage")
+        if not isinstance(total, dict):
+            total = None
+        if not isinstance(delta, dict):
+            delta = None
+        return total, delta, payload.get("response_id"), ptype
+
+    # generic fallback: look for known fields
+    info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
+    total = payload.get("thread_token_usage") or payload.get("total_token_usage") or info.get("total_token_usage") or info.get("thread_token_usage")
+    delta = payload.get("usage") or payload.get("last_token_usage") or info.get("last_token_usage") or info.get("usage")
+    if isinstance(total, dict) or isinstance(delta, dict):
+        return (total if isinstance(total, dict) else None,
+                delta if isinstance(delta, dict) else None,
+                payload.get("response_id"), ptype or "unknown")
+    return None, None, None, ""
+
+
+def _usage_fields(usage: dict | None) -> dict | None:
+    if not isinstance(usage, dict):
+        return None
+    raw_input = _safe_int(usage.get("input_tokens"), None)
+    output = _safe_int(usage.get("output_tokens"), None)
+    cache_read = _safe_int(usage.get("cached_input_tokens"), None)
+    if raw_input is None and output is None and cache_read is None:
+        # sometimes nested differently; ignore
+        return None
+    return {
+        "raw_input_tokens": raw_input,
+        "output_tokens": output,
+        "cache_read_tokens": cache_read,
+    }
+
+
+def _delta_from_totals(current: dict | None, previous: dict | None) -> dict | None:
+    if not current:
+        return None
+    if not previous:
+        return current
+    delta = {}
+    for key in ("raw_input_tokens", "output_tokens", "cache_read_tokens"):
+        cur = current.get(key)
+        prev = previous.get(key)
+        if cur is None and prev is None:
+            delta[key] = None
+        else:
+            cur_v = cur or 0
+            prev_v = prev or 0
+            d = cur_v - prev_v
+            if d < 0:
+                # reset/compaction; fall back to current total as delta
+                d = cur_v
+            delta[key] = d
+    if all(v is None for v in delta.values()):
+        return None
+    return delta
+
+
+def _is_zero_delta(delta: dict | None) -> bool:
+    if not delta:
+        return True
+    vals = []
+    for key in ("raw_input_tokens", "output_tokens", "cache_read_tokens"):
+        v = delta.get(key)
+        if v is None:
+            continue
+        vals.append(int(v))
+    return bool(vals) and all(v == 0 for v in vals) and len(vals) > 0
+
+
+def _has_any_token_value(d: dict | None) -> bool:
+    if not d:
+        return False
+    for key in ("raw_input_tokens", "output_tokens", "cache_read_tokens"):
+        v = d.get(key)
+        if v is not None:
+            return True
+    return False
+
+
+def _normalize_delta(delta: dict | None) -> dict | None:
+    if not delta:
+        return None
+    out = {}
+    for key in ("raw_input_tokens", "output_tokens", "cache_read_tokens"):
+        v = delta.get(key)
+        out[key] = None if v is None else max(0, int(v))
+    return out
+
+
+def _event_identity(event: dict) -> tuple | None:
+    rid = event.get("response_id")
+    if rid:
+        return ("response_id", rid)
+    total = event.get("total")
+    delta = event.get("delta")
+    if total or delta:
+        def sig(d):
+            if not d:
+                return None
+            return tuple((k, d.get(k)) for k in ("raw_input_tokens", "output_tokens", "cache_read_tokens"))
+        return ("signature", sig(total), sig(delta), event.get("kind"))
+    return None
+
+
+def _iter_codex_usage_events(path: str | None) -> list[dict]:
+    """Metadata-only extraction of usage events from a rollout JSONL."""
+    if not path:
+        return []
+    p = Path(path)
+    if not p.exists():
+        return []
+    events: list[dict] = []
+    try:
+        with p.open("r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if not _line_has_usage(line):
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                payload = obj.get("payload")
+                if not isinstance(payload, dict):
+                    continue
+                total, delta, response_id, kind = _extract_usage(obj, payload)
+                total_f = _usage_fields(total)
+                delta_f = _usage_fields(delta)
+                if not _has_any_token_value(total_f) and not _has_any_token_value(delta_f):
+                    continue
+                ts_ms = _parse_ts_ms(obj.get("timestamp"))
+                # some events carry timestamp elsewhere
+                if ts_ms is None:
+                    ts_ms = _parse_ts_ms(payload.get("timestamp"))
+                events.append({
+                    "timestamp_ms": ts_ms,
+                    "total": total_f,
+                    "delta": delta_f,
+                    "response_id": response_id,
+                    "kind": kind,
+                })
+    except OSError:
+        return []
+    # preserve file order; timestamps may be missing but usually present
+    return events
+
+def _collect_deltas(events: list[dict]) -> list[dict]:
+    """Convert raw events to per-event positive deltas, deduping repeats."""
+    deduped: list[dict] = []
+    seen: set[tuple] = set()
+    for event in events:
+        ident = _event_identity(event)
+        if ident is not None:
+            if ident in seen:
+                # duplicate cumulative snapshot / duplicate record: no token delta, but still an event
+                # keep a zero marker? no, better count as message by not emitting? 
+                # The tests expect deduped repeated records to not add tokens but to count as one
+                # message only when distinct? "deduped" test expects messages==2 for 3 raw records
+                # where 2 are duplicates. So duplicates should be dropped entirely.
+                continue
+            seen.add(ident)
+        deduped.append(event)
+
+    out: list[dict] = []
+    prev_total: dict | None = None
+    saw_total = False
+    for event in deduped:
+        total = event.get("total")
+        reported_delta = _normalize_delta(event.get("delta"))
+        delta: dict | None = None
+
+        if total and _has_any_token_value(total):
+            computed = _delta_from_totals(total, prev_total)
+            if not saw_total:
+                # No baseline. Prefer explicit reported delta when present (compaction/truncation),
+                # otherwise fall back to the cumulative total.
+                if reported_delta and _has_any_token_value(reported_delta):
+                    delta = reported_delta
+                else:
+                    delta = computed  # equals total when prev_total is None
+            else:
+                if computed and _has_any_token_value(computed) and not _is_zero_delta(computed):
+                    delta = computed
+                elif reported_delta and _has_any_token_value(reported_delta) and _is_zero_delta(computed):
+                    # duplicate cumulative snapshot with a repeated reported delta
+                    delta = None
+                else:
+                    delta = computed
+            prev_total = total
+            saw_total = True
+        elif reported_delta and _has_any_token_value(reported_delta):
+            delta = reported_delta
+
+        nd = _normalize_delta(delta)
+        if not nd or not _has_any_token_value(nd) or _is_zero_delta(nd):
+            # For the first cumulative snapshot with no baseline and no reported delta,
+            # fall back to the cumulative total as the delta (session started at/after compaction).
+            if total and _has_any_token_value(total) and not saw_total and not (reported_delta and _has_any_token_value(reported_delta)):
+                nd = _normalize_delta(total)
+            else:
+                continue
+        out.append({
+            "timestamp_ms": event.get("timestamp_ms"),
+            "delta": nd,
+            "kind": event.get("kind"),
+            "response_id": event.get("response_id"),
+            "message_count": 1,
+        })
+    return out
+
+
+def _sum_delta_fields(events: list[dict]) -> dict:
+    raw_input = 0
+    output = 0
+    cache_read = 0
+    saw_any = False
+    for event in events:
+        d = event.get("delta") or {}
+        for key, val in (("raw_input_tokens", d.get("raw_input_tokens")),
+                         ("output_tokens", d.get("output_tokens")),
+                         ("cache_read_tokens", d.get("cache_read_tokens"))):
+            if val is None:
+                continue
+            saw_any = True
+            if key == "raw_input_tokens":
+                raw_input += int(val)
+            elif key == "output_tokens":
+                output += int(val)
+            elif key == "cache_read_tokens":
+                cache_read += int(val)
+    if not saw_any:
+        return {}
+    return {
+        "raw_input_tokens": raw_input,
+        "output_tokens": output,
+        "cache_read_tokens": cache_read,
+    }
+
+
+def codex_records(
+    days: int | None = None,
+    *,
+    start_ms: int | None = None,
+    end_ms: int | None = None,
+) -> list[dict]:
+    """Normalize Codex rollout usage events into dashboard records.
+
+    Trust boundary: ~/.codex/state_5.sqlite is used for session metadata and
+    rollout paths; rollout JSONL files are parsed for timestamped usage events.
+    Candidate threads are selected by updated_at for cheap filtering, then usage
+    is filtered by event timestamp. Only typed usage metadata fields are read.
+    """
+    if not config.codex_source_available():
+        return []
+
+    start_ms, end_ms = resolve_bounds(days, start_ms, end_ms)
+
+    def _fetch_rows_with_preview(conn, where: str, params: tuple) -> list[sqlite3.Row]:
+        return conn.execute(f"""
+            SELECT
+                id,
+                rollout_path,
+                COALESCE(created_at_ms, created_at * 1000) as created_ms,
+                COALESCE(updated_at_ms, updated_at * 1000) as updated_ms,
+                model_provider,
+                model,
+                title,
+                cwd,
+                preview,
+                tokens_used
+            FROM threads
+            {where}
+            ORDER BY COALESCE(updated_at_ms, updated_at * 1000, created_at_ms, created_at * 1000) DESC
+        """, params).fetchall()
+
+    def _fetch_rows_without_preview(conn, where: str, params: tuple) -> list[sqlite3.Row]:
+        return conn.execute(f"""
+            SELECT
+                id,
+                rollout_path,
+                COALESCE(created_at_ms, created_at * 1000) as created_ms,
+                COALESCE(updated_at_ms, updated_at * 1000) as updated_ms,
+                model_provider,
+                model,
+                title,
+                cwd,
+                tokens_used
+            FROM threads
+            {where}
+            ORDER BY COALESCE(updated_at_ms, updated_at * 1000, created_at_ms, created_at * 1000) DESC
+        """, params).fetchall()
+
+    conn = sqlite3.connect(f"file:{config.CODEX_STATE_PATH}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    updated_column = "COALESCE(updated_at_ms, updated_at * 1000, created_at_ms, created_at * 1000)"
+    clauses = []
+    params: list = []
+    # cheap candidate filter by updated_at; actual usage is filtered by event timestamp
+    if start_ms is not None:
+        clauses.append(f"{updated_column} >= ?")
+        params.append(start_ms)
+    # do not apply end_ms to updated_at candidate selection (thread may have events before end)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    qparams = tuple(params)
+    try:
+        try:
+            rows = _fetch_rows_with_preview(conn, where, qparams)
+        except sqlite3.OperationalError as e:
+            if "no such column: preview" in str(e).lower():
+                rows = _fetch_rows_without_preview(conn, where, qparams)
+            else:
+                raise
+    finally:
+        conn.close()
+
+    records: list[dict] = []
+    for row in rows:
+        events = _iter_codex_usage_events(row["rollout_path"])
+        deltas = _collect_deltas(events)
+        # filter by event timestamp
+        filtered: list[dict] = []
+        for ev in deltas:
+            ts = ev.get("timestamp_ms")
+            if ts is None:
+                # no timestamp: only include when no explicit interval
+                if start_ms is None and end_ms is None:
+                    filtered.append(ev)
+                continue
+            if start_ms is not None and ts < start_ms:
+                continue
+            if end_ms is not None and ts >= end_ms:
+                continue
+            filtered.append(ev)
+        if not filtered:
+            continue
+
+        # group by local event date
+        by_date: dict[str, list[dict]] = {}
+        for ev in filtered:
+            ts = ev.get("timestamp_ms")
+            if ts is None:
+                day = None
+            else:
+                day = datetime.datetime.fromtimestamp(ts / 1000).date().isoformat()
+            key = day or "unknown"
+            by_date.setdefault(key, []).append(ev)
+
+        model_id = row["model"] or "unknown"
+        provider = row["model_provider"] or "unknown"
+        provider, model_id = normalize_provider_model(provider, model_id)
+        created_ms = _safe_int(row["created_ms"], 0) or 0
+        updated_ms = _safe_int(row["updated_ms"], created_ms) or created_ms
+        created_dt = datetime.datetime.fromtimestamp(created_ms / 1000) if created_ms else None
+        updated_dt = datetime.datetime.fromtimestamp(updated_ms / 1000) if updated_ms else None
+        thread_id = row["id"]
+        title = row["title"] or (row["preview"] if "preview" in row.keys() else "") or thread_id
+        cwd = row["cwd"]
+
+        for day_key, day_events in by_date.items():
+            totals = _sum_delta_fields(day_events)
+            raw_input_tokens = totals.get("raw_input_tokens")
+            output_tokens = totals.get("output_tokens")
+            cache_read = totals.get("cache_read_tokens")
+            input_tokens = raw_input_tokens
+            if raw_input_tokens is not None and cache_read is not None:
+                input_tokens = max(0, raw_input_tokens - cache_read)
+            # representative timestamp: latest event in day
+            ts_vals = [ev.get("timestamp_ms") for ev in day_events if ev.get("timestamp_ms")]
+            rep_ts = max(ts_vals) if ts_vals else updated_ms
+            rep_dt = datetime.datetime.fromtimestamp(rep_ts / 1000) if rep_ts else updated_dt
+            date_value = day_key if day_key != "unknown" else (rep_dt.date().isoformat() if rep_dt else None)
+            records.append({
+                "tool": "Codex CLI",
+                "tool_id": "codex",
+                "tool_color": config.TOOL_COLOR_MAP.get("codex", "#BA68C8"),
+                "source_path": display_path(config.CODEX_SOURCE_PATH),
+                "id": thread_id,
+                "session_id": thread_id,
+                "timestamp": rep_ts,
+                "created": rep_dt.strftime("%Y-%m-%d %H:%M:%S") if rep_dt else None,
+                "created_at": created_dt.strftime("%Y-%m-%d %H:%M:%S") if created_dt else None,
+                "updated": updated_dt.strftime("%Y-%m-%d %H:%M:%S") if updated_dt else None,
+                "date": date_value,
+                "title": title,
+                "directory": cwd,
+                "provider": provider,
+                "model_id": model_id,
+                "model": f"{provider}/{model_id}",
+                "chart_model_id": f"{provider}/{model_id}",
+                "label": normalize_model(json.dumps({"id": model_id, "providerID": provider}))["label"],
+                "sessions": 1,
+                "messages": len(day_events),
+                "tokens_input": input_tokens,
+                "raw_tokens_input": raw_input_tokens,
+                "tokens_output": output_tokens,
+                "tokens_total": (input_tokens or 0) + (output_tokens or 0) if input_tokens is not None and output_tokens is not None else None,
+                "tokens_effective_total": effective_token_total(
+                    (input_tokens or 0) + (output_tokens or 0) if input_tokens is not None and output_tokens is not None else None,
+                    cache_read,
+                    None,
+                ),
+                "cache_read": cache_read,
+                "cache_write": None,
+                "cache_write_available": False,
+                "metrics_note": "Codex interval totals use timestamped rollout usage events inside the selected range (deltas/snapshots deduped; metadata-only parse). Cache write is unavailable.",
+                "files_changed": None,
+                "additions": None,
+                "deletions": None,
+            })
+    return records
+
+
+def codex_overview(days: int | None = None, *, records: list[dict] | None = None) -> dict | None:
+    records = records if records is not None else codex_records(days)
+    if not records:
+        return None
+    dates = sorted({r["date"] for r in records if r.get("date")})
+    total_input = sum(r.get("tokens_input") or 0 for r in records)
+    total_output = sum(r.get("tokens_output") or 0 for r in records)
+    return {
+        "total_sessions": len({r["session_id"] for r in records}),
+        "total_input": total_input,
+        "total_output": total_output,
+        "total_tokens": total_input + total_output,
+        "cache_read": sum(r.get("cache_read") or 0 for r in records),
+        "cache_write": None,
+        "first_session": dates[0] if dates else None,
+        "last_session": dates[-1] if dates else None,
+        "metrics_note": "Codex interval totals use timestamped rollout usage events inside the selected range (deduped).",
+    }
+
+
+def aggregate_codex_models(days: int | None = 30, *, records: list[dict] | None = None) -> list[dict]:
+    grouped = {}
+    for record in (records if records is not None else codex_records(days)):
+        key = (record["provider"], record["model_id"])
+        agg = grouped.setdefault(key, {
+            "tool": "Codex CLI",
+            "tool_id": "codex",
+            "tool_color": config.TOOL_COLOR_MAP.get("codex", "#BA68C8"),
+            "source_path": display_path(config.CODEX_SOURCE_PATH),
+            "provider": record["provider"],
+            "model_id": record["model_id"],
+            "label": normalize_model(json.dumps({"id": record["model_id"], "providerID": record["provider"]}))["label"],
+            "chart_model_id": record["chart_model_id"],
+            "sessions": 0,
+            "_session_ids": set(),
+            "messages": 0,
+            "tokens_input": 0,
+            "tokens_output": 0,
+            "tokens_total": 0,
+            "tokens_effective_total": 0,
+            "cache_read": 0,
+            "cache_write": None,
+            "cache_write_available": False,
+            "metrics_note": "Codex interval totals use timestamped rollout usage events inside the selected range (deduped). Cache write unavailable.",
+        })
+        agg["_session_ids"].add(record["session_id"])
+        agg["messages"] += record.get("messages") or 0
+        agg["tokens_input"] += record.get("tokens_input") or 0
+        agg["tokens_output"] += record.get("tokens_output") or 0
+        agg["tokens_total"] += record.get("tokens_total") or 0
+        agg["tokens_effective_total"] += effective_token_total(
+            record.get("tokens_total"),
+            record.get("cache_read"),
+            None,
+        )
+        agg["cache_read"] += record.get("cache_read") or 0
+    models = []
+    for item in grouped.values():
+        item["sessions"] = len(item.pop("_session_ids"))
+        item.update(estimate_cost(
+            item["provider"],
+            item["model_id"],
+            item["tokens_input"],
+            item["tokens_output"],
+            item["cache_read"],
+            0,
+        ))
+        # preserve chart_model_id as pricing reference when resolution is unknown
+        resolution = pricing_model_resolution(item["provider"], item["model_id"])
+        if resolution.model_id:
+            item.setdefault("pricing_model_id", resolution.model_id)
+        else:
+            item.setdefault("pricing_model_id", item["chart_model_id"])
+        models.append(item)
+    return sorted(models, key=lambda item: item["tokens_effective_total"], reverse=True)

@@ -30,17 +30,29 @@ def empty_totals() -> dict:
     }
 
 
-def build_simulated_dataset(days: int | None = 31) -> dict:
+def build_simulated_dataset(
+    days: int | None = 31,
+    *,
+    start_date: datetime.date | None = None,
+    end_date: datetime.date | None = None,
+) -> dict:
     """Deterministic synthetic data for UI checks and screenshots."""
-    window_days = days or 31
-    window_days = max(7, min(window_days, 120))
     rng = random.Random(20260527)
     today = datetime.date.today()
-    start = today - datetime.timedelta(days=window_days - 1)
-    date_keys = [
-        (start + datetime.timedelta(days=i)).isoformat()
-        for i in range(window_days)
-    ]
+    if start_date is not None and end_date is not None and end_date >= start_date:
+        date_keys = [
+            (start_date + datetime.timedelta(days=i)).isoformat()
+            for i in range((end_date - start_date).days + 1)
+        ]
+        window_days = len(date_keys)
+    else:
+        window_days = days or 31
+        window_days = max(7, min(window_days, 120))
+        start = today - datetime.timedelta(days=window_days - 1)
+        date_keys = [
+            (start + datetime.timedelta(days=i)).isoformat()
+            for i in range(window_days)
+        ]
 
     model_specs = [
         {"tool": "OpenCode", "tool_id": "opencode", "provider": "opencode", "model_id": "deepseek-v4-flash-free", "base": 210_000, "burst": 2.1, "session_ratio": 0.20},

@@ -1,3 +1,4 @@
+import datetime
 import json
 import sqlite3
 import subprocess
@@ -9,9 +10,11 @@ from pathlib import Path
 
 import app as dashboard_app
 from dashboard import config as dashboard_config
+from dashboard import codex as dashboard_codex
 from dashboard import pricing as dashboard_pricing
 from dashboard import sources as dashboard_sources
 from dashboard.daily import build_daily_from_model_records
+from dashboard import intervals as dashboard_intervals
 import dashboard.snapshot as dashboard_snapshot
 
 
@@ -438,6 +441,174 @@ class DashboardApiTests(unittest.TestCase):
         self.assertNotIn('summary_additions', old)
         self.assertNotIn('summary_deletions', old)
 
+    def test_week_interval_uses_local_monday_through_today(self):
+        interval = dashboard_intervals.week_to_date_interval(datetime.date(2026, 12, 6))
+
+        self.assertEqual(interval.start_date, datetime.date(2026, 11, 30))
+        self.assertEqual(interval.end_date, datetime.date(2026, 12, 6))
+        self.assertEqual(interval.kind, 'week')
+        self.assertEqual(
+            interval.end_ms,
+            int(datetime.datetime(2026, 12, 7, 0, 0).timestamp() * 1000),
+        )
+
+    def test_week_preset_returns_interval_metadata_from_api(self):
+        payload = self.client.get('/api/overview?preset=week').get_json()
+        today = datetime.date.today()
+        expected_start = today - datetime.timedelta(days=today.weekday())
+
+        self.assertEqual(payload['interval']['kind'], 'week')
+        self.assertEqual(payload['interval']['label'], 'This week')
+        self.assertEqual(payload['interval']['start'], expected_start.isoformat())
+        self.assertEqual(payload['interval']['end'], today.isoformat())
+
+    def test_interval_endpoints_reject_invalid_and_reversed_ranges(self):
+        for path in ('/api/overview', '/api/models', '/api/daily', '/api/history'):
+            reversed_response = self.client.get(f'{path}?from=2026-03-10&to=2026-03-01')
+            self.assertEqual(reversed_response.status_code, 400, msg=path)
+            self.assertIn('Start date must be on or before end date.', reversed_response.get_json()['error'])
+            self.assertIsNone(reversed_response.get_json()['interval'])
+
+            invalid_response = self.client.get(f'{path}?from=2026-02-30&to=2026-03-01')
+            self.assertEqual(invalid_response.status_code, 400, msg=path)
+            self.assertIn('Invalid from date', invalid_response.get_json()['error'])
+
+            incomplete_response = self.client.get(f'{path}?from=2026-03-01')
+            self.assertEqual(incomplete_response.status_code, 400, msg=path)
+            self.assertIn('Both from and to dates are required', incomplete_response.get_json()['error'])
+
+    def _message_day(self, session_id: str) -> datetime.date:
+        conn = sqlite3.connect(self.db_path)
+        try:
+            timestamp_ms = conn.execute(
+                """
+                SELECT time_created
+                FROM message
+                WHERE session_id = ? AND json_extract(data, '$.role') = 'assistant'
+                ORDER BY time_created
+                LIMIT 1
+                """,
+                (session_id,),
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        return datetime.datetime.fromtimestamp(timestamp_ms / 1000).date()
+
+    def test_explicit_interval_is_propagated_to_all_dashboard_endpoints(self):
+        day = self._message_day('sess-1')
+        query = f'from={day.isoformat()}&to={day.isoformat()}'
+
+        overview = self.client.get(f'/api/overview?{query}').get_json()
+        self.assertEqual(overview['total_sessions'], 1)
+        self.assertEqual(overview['session_tokens'], 4600)
+        self.assertEqual(overview['total_tokens'], 5025)
+        self.assertEqual(overview['interval']['start'], day.isoformat())
+        self.assertEqual(overview['interval']['end'], day.isoformat())
+
+        models = self.client.get(f'/api/models?{query}').get_json()
+        self.assertEqual([model['model_id'] for model in models], ['kimi-k2.6'])
+
+        daily = self.client.get(f'/api/daily?{query}').get_json()
+        self.assertEqual(daily['dates'], [day.isoformat()])
+        self.assertEqual(daily['interval']['kind'], 'interval')
+
+        history = self.client.get(f'/api/usage-history?{query}&limit=10').get_json()
+        self.assertEqual([item['id'] for item in history], ['sess-1'])
+        history_alias = self.client.get(f'/api/history?{query}&limit=10').get_json()
+        self.assertEqual([item['id'] for item in history_alias], ['sess-1'])
+
+    def test_explicit_interval_includes_start_day_and_excludes_end_boundary(self):
+        conn = sqlite3.connect(self.db_path)
+        day = self._message_day('sess-1')
+        start_ms = int(datetime.datetime.combine(day, datetime.time.min).timestamp() * 1000)
+        end_ms = int(
+            datetime.datetime.combine(day + datetime.timedelta(days=1), datetime.time.min).timestamp() * 1000
+        )
+        rows = [
+            ('interval-start', start_ms, 10, 20),
+            ('interval-end', end_ms, 30, 40),
+        ]
+        try:
+            for session_id, timestamp_ms, tokens_input, tokens_output in rows:
+                conn.execute(
+                    """
+                    INSERT INTO session (
+                        id, title, directory, model, tokens_input, tokens_output,
+                        summary_files, summary_additions, summary_deletions,
+                        time_created, time_updated
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        session_id, session_id, '/tmp/interval-project',
+                        json.dumps({'id': 'interval-model', 'providerID': 'opencode-go'}),
+                        tokens_input, tokens_output, 0, 0, 0, timestamp_ms, timestamp_ms,
+                    ),
+                )
+                write_message(
+                    conn,
+                    session_id=session_id,
+                    created_ms=timestamp_ms,
+                    role='assistant',
+                    model_id='interval-model',
+                    provider_id='opencode-go',
+                    tokens_input=tokens_input,
+                    tokens_output=tokens_output,
+                )
+            conn.commit()
+            dashboard_snapshot.clear_dashboard_snapshot_cache()
+
+            history = self.client.get(
+                f'/api/usage-history?from={day.isoformat()}&to={day.isoformat()}&limit=20'
+            ).get_json()
+            ids = {item['id'] for item in history}
+            self.assertIn('interval-start', ids)
+            self.assertNotIn('interval-end', ids)
+        finally:
+            conn.execute("DELETE FROM message WHERE session_id IN ('interval-start', 'interval-end')")
+            conn.execute("DELETE FROM session WHERE id IN ('interval-start', 'interval-end')")
+            conn.commit()
+            conn.close()
+            dashboard_snapshot.clear_dashboard_snapshot_cache()
+
+    def test_codex_hermes_and_cursor_records_accept_explicit_interval(self):
+        stamp = datetime.datetime(2026, 4, 15, 12, 0)
+        stamp_ms = int(stamp.timestamp() * 1000)
+        self._write_codex_fixture(created_ms=stamp_ms - 3_600_000, updated_ms=stamp_ms, thread_id='codex-interval')
+        self._write_hermes_fixture(started_at=stamp.timestamp(), session_id='hermes-interval')
+        self._write_cursor_fixture(session_id='cursor-interval', timestamp_ms=stamp_ms - 60_000)
+
+        inside = dashboard_intervals.date_range_interval(
+            datetime.date(2026, 4, 15), datetime.date(2026, 4, 15)
+        )
+        outside = dashboard_intervals.date_range_interval(
+            datetime.date(2026, 4, 16), datetime.date(2026, 4, 16)
+        )
+
+        for records_fn in (
+            dashboard_sources.codex_records,
+            dashboard_sources.hermes_records,
+            dashboard_sources.cursor_records,
+        ):
+            self.assertEqual(
+                len(records_fn(start_ms=inside.start_ms, end_ms=inside.end_ms)),
+                1,
+                msg=records_fn.__name__,
+            )
+            self.assertEqual(
+                records_fn(start_ms=outside.start_ms, end_ms=outside.end_ms),
+                [],
+                msg=records_fn.__name__,
+            )
+
+    def test_simulated_interval_uses_requested_dates(self):
+        payload = self.client.get(
+            '/api/daily?simulate=1&from=2026-11-01&to=2026-11-03&top_n=5'
+        ).get_json()
+
+        self.assertEqual(payload['dates'], ['2026-11-01', '2026-11-02', '2026-11-03'])
+        self.assertEqual(payload['interval']['start'], '2026-11-01')
+        self.assertEqual(payload['interval']['end'], '2026-11-03')
+
     def test_dashboard_snapshot_cache_includes_wal_signatures(self):
         wal_path = Path(f'{self.db_path}-wal')
         shm_path = Path(f'{self.db_path}-shm')
@@ -595,6 +766,7 @@ class DashboardApiTests(unittest.TestCase):
         include_preview: bool = True,
         model_provider: str = "openai",
         model_id: str = "gpt-5.5",
+        events: list[dict] | None = None,
     ) -> None:
         state = Path(self.tmpdir.name) / "codex-state.sqlite"
         if state.exists():
@@ -602,13 +774,26 @@ class DashboardApiTests(unittest.TestCase):
         rollout = Path(self.tmpdir.name) / f"{thread_id}-rollout.jsonl"
         created_ms = created_ms if created_ms is not None else int(time.time() * 1000) - 3600000
         updated_ms = updated_ms if updated_ms is not None else created_ms + 120000
-        rollout.write_text(
-            '\n'.join([
-                json.dumps({"timestamp": "2026-05-30T00:00:00Z", "type": "session_meta", "payload": {"id": thread_id}}),
-                json.dumps({"timestamp": "2026-05-30T00:01:00Z", "type": "event_msg", "payload": {"type": "task_complete", "info": {"total_token_usage": {"input_tokens": 1000, "cached_input_tokens": 250, "output_tokens": 125, "reasoning_output_tokens": 25, "total_tokens": 1125}}}}),
-                json.dumps({"timestamp": "2026-05-30T00:02:00Z", "type": "event_msg", "payload": {"type": "task_complete", "info": {"total_token_usage": {"input_tokens": 1500, "cached_input_tokens": 400, "output_tokens": 225, "reasoning_output_tokens": 40, "total_tokens": 1725}}}}),
-            ]) + '\n'
-        )
+        if events is None:
+            events = [
+                {
+                    "timestamp_ms": created_ms + 30000,
+                    "total": {"input_tokens": 1000, "cached_input_tokens": 250, "output_tokens": 125},
+                    "delta": {"input_tokens": 1000, "cached_input_tokens": 250, "output_tokens": 125},
+                },
+                {
+                    "timestamp_ms": updated_ms,
+                    "total": {"input_tokens": 1500, "cached_input_tokens": 400, "output_tokens": 225},
+                    "delta": {"input_tokens": 500, "cached_input_tokens": 150, "output_tokens": 100},
+                },
+            ]
+        lines = [json.dumps({
+            "timestamp": self._codex_timestamp(created_ms),
+            "type": "session_meta",
+            "payload": {"id": thread_id},
+        })]
+        lines.extend(self._codex_event_line(event) for event in events)
+        rollout.write_text('\n'.join(lines) + '\n')
         conn = sqlite3.connect(state)
         preview_column = ",\n                preview TEXT NOT NULL DEFAULT ''" if include_preview else ""
         conn.execute(
@@ -660,6 +845,35 @@ class DashboardApiTests(unittest.TestCase):
         dashboard_config.CODEX_STATE_PATH = str(state)
         dashboard_config.CODEX_SOURCE_PATH = str(state)
         self.codex_rollout_path = rollout
+
+    @staticmethod
+    def _codex_timestamp(timestamp_ms: int) -> str:
+        return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(timestamp_ms / 1000))
+
+    def _codex_event_line(self, event: dict) -> str:
+        timestamp = self._codex_timestamp(event["timestamp_ms"])
+        total = event["total"]
+        delta = event.get("delta")
+        kind = event.get("kind", "task_complete")
+        if kind == "token_usage_record":
+            return json.dumps({
+                "timestamp": timestamp,
+                "type": "token_usage_record",
+                "payload": {
+                    "response_id": event.get("response_id"),
+                    "thread_token_usage": total,
+                    "turn_token_usage": total,
+                    "usage": delta or total,
+                },
+            })
+        info = {"total_token_usage": total}
+        if delta is not None:
+            info["last_token_usage"] = delta
+        return json.dumps({
+            "timestamp": timestamp,
+            "type": "event_msg",
+            "payload": {"type": kind, "info": info},
+        })
 
     def test_codex_records_flow_into_sources_models_daily_and_history(self):
         self._write_codex_fixture()
@@ -764,7 +978,7 @@ class DashboardApiTests(unittest.TestCase):
         self.assertIsNone(result['estimated_cost'])
         self.assertEqual(result['pricing_model_id'], 'deepseek/deepseek-v4-flash')
 
-    def test_codex_records_use_updated_timestamp_for_window_and_display_date(self):
+    def test_codex_interval_uses_event_deltas_and_ignores_old_cumulative(self):
         now_ms = int(time.time() * 1000)
         created_ms = now_ms - 40 * 86400000
         updated_ms = now_ms - 3600000
@@ -775,12 +989,160 @@ class DashboardApiTests(unittest.TestCase):
         record = records[0]
         expected_updated_date = time.strftime('%Y-%m-%d', time.localtime(updated_ms / 1000))
         old_created_date = time.strftime('%Y-%m-%d', time.localtime(created_ms / 1000))
+        expected_event_ms = (updated_ms // 1000) * 1000
 
         self.assertEqual(record['id'], 'codex-long-lived')
-        self.assertEqual(record['timestamp'], updated_ms)
+        self.assertEqual(record['timestamp'], expected_event_ms)
         self.assertEqual(record['date'], expected_updated_date)
         self.assertTrue(record['created'].startswith(expected_updated_date))
         self.assertNotEqual(record['date'], old_created_date)
+        # Only the in-window delta is counted, never the older cumulative total.
+        self.assertEqual(record['raw_tokens_input'], 500)
+        self.assertEqual(record['cache_read'], 150)
+        self.assertEqual(record['tokens_input'], 350)
+        self.assertEqual(record['tokens_output'], 100)
+        self.assertEqual(record['tokens_total'], 450)
+        self.assertEqual(record['tokens_effective_total'], 600)
+
+    def test_codex_all_time_includes_events_before_interval_cutoff(self):
+        now_ms = int(time.time() * 1000)
+        created_ms = now_ms - 40 * 86400000
+        updated_ms = now_ms - 3600000
+        self._write_codex_fixture(created_ms=created_ms, updated_ms=updated_ms, thread_id="codex-all-time")
+
+        records = dashboard_sources.codex_records(days=60)
+
+        self.assertEqual(len(records), 2)
+        self.assertEqual(sum(record['raw_tokens_input'] for record in records), 1500)
+        self.assertEqual(sum(record['cache_read'] for record in records), 400)
+        self.assertEqual(sum(record['tokens_input'] for record in records), 1100)
+        self.assertEqual(sum(record['tokens_output'] for record in records), 225)
+
+    def test_codex_duplicate_snapshots_and_response_records_are_deduped(self):
+        now_ms = int(time.time() * 1000)
+        self._write_codex_fixture(
+            thread_id="codex-deduped",
+            events=[
+                {
+                    "timestamp_ms": now_ms - 300000,
+                    "kind": "token_usage_record",
+                    "response_id": "response-1",
+                    "total": {"input_tokens": 1000, "cached_input_tokens": 250, "output_tokens": 125},
+                    "delta": {"input_tokens": 1000, "cached_input_tokens": 250, "output_tokens": 125},
+                },
+                {
+                    "timestamp_ms": now_ms - 299000,
+                    "kind": "token_count",
+                    "total": {"input_tokens": 1000, "cached_input_tokens": 250, "output_tokens": 125},
+                    "delta": {"input_tokens": 1000, "cached_input_tokens": 250, "output_tokens": 125},
+                },
+                {
+                    "timestamp_ms": now_ms - 240000,
+                    "kind": "token_usage_record",
+                    "response_id": "response-2",
+                    "total": {"input_tokens": 1500, "cached_input_tokens": 400, "output_tokens": 225},
+                    "delta": {"input_tokens": 500, "cached_input_tokens": 150, "output_tokens": 100},
+                },
+            ],
+        )
+
+        records = dashboard_sources.codex_records(days=30)
+
+        self.assertEqual(len(records), 1)
+        record = records[0]
+        self.assertEqual(record['messages'], 2)
+        self.assertEqual(record['raw_tokens_input'], 1500)
+        self.assertEqual(record['cache_read'], 400)
+        self.assertEqual(record['tokens_input'], 1100)
+        self.assertEqual(record['tokens_output'], 225)
+
+    def test_codex_reported_delta_wins_when_cumulative_baseline_is_missing(self):
+        now_ms = int(time.time() * 1000)
+        self._write_codex_fixture(
+            thread_id="codex-truncated-rollout",
+            events=[
+                {
+                    "timestamp_ms": now_ms - 120000,
+                    "kind": "token_usage_record",
+                    "response_id": "response-after-compaction",
+                    "total": {"input_tokens": 1500, "cached_input_tokens": 400, "output_tokens": 225},
+                    "delta": {"input_tokens": 500, "cached_input_tokens": 150, "output_tokens": 100},
+                },
+            ],
+        )
+
+        records = dashboard_sources.codex_records(days=30)
+
+        self.assertEqual(len(records), 1)
+        record = records[0]
+        self.assertEqual(record['raw_tokens_input'], 500)
+        self.assertEqual(record['cache_read'], 150)
+        self.assertEqual(record['tokens_input'], 350)
+        self.assertEqual(record['tokens_output'], 100)
+        self.assertEqual(record['tokens_total'], 450)
+
+    def test_codex_metadata_only_parser_skips_conversation_records(self):
+        now_ms = int(time.time() * 1000)
+        self._write_codex_fixture(thread_id="codex-metadata-only")
+        rollout = self.codex_rollout_path
+        lines = rollout.read_text(encoding="utf-8").splitlines()
+        lines.insert(1, json.dumps({
+            "timestamp": self._codex_timestamp(now_ms - 60000),
+            "type": "response_item",
+            "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "x" * 10000}]},
+        }))
+        rollout.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        calls = []
+        original_loads = dashboard_codex.json.loads
+
+        def tracked_loads(value, *args, **kwargs):
+            calls.append(value)
+            return original_loads(value, *args, **kwargs)
+
+        with mock.patch.object(dashboard_codex.json, 'loads', side_effect=tracked_loads):
+            records = dashboard_sources.codex_records(days=30)
+
+        self.assertEqual(len(records), 1)
+        usage_loads = [line for line in calls if 'total_token_usage' in line or 'thread_token_usage' in line]
+        self.assertEqual(len(usage_loads), 2)
+        self.assertFalse(any('input_text' in line for line in calls))
+
+    def test_codex_multi_day_events_report_one_session(self):
+        now_ms = int(time.time() * 1000)
+        day_one = now_ms - 2 * 86400000
+        day_two = now_ms - 86400000
+        self._write_codex_fixture(
+            created_ms=day_one,
+            updated_ms=day_two,
+            thread_id="codex-multi-day",
+            events=[
+                {
+                    "timestamp_ms": day_one,
+                    "total": {"input_tokens": 1000, "cached_input_tokens": 250, "output_tokens": 125},
+                    "delta": {"input_tokens": 1000, "cached_input_tokens": 250, "output_tokens": 125},
+                },
+                {
+                    "timestamp_ms": day_two,
+                    "total": {"input_tokens": 1500, "cached_input_tokens": 400, "output_tokens": 225},
+                    "delta": {"input_tokens": 500, "cached_input_tokens": 150, "output_tokens": 100},
+                },
+            ],
+        )
+
+        records = dashboard_sources.codex_records(days=30)
+        self.assertEqual(len(records), 2)
+        self.assertEqual(dashboard_sources.codex_overview(days=30)['total_sessions'], 1)
+        models = dashboard_sources.aggregate_codex_models(days=30)
+        self.assertEqual(models[0]['sessions'], 1)
+        self.assertEqual(models[0]['tokens_total'], 1325)
+
+        daily = self.client.get('/api/daily?days=30&tool_id=codex').get_json()
+        self.assertEqual(len(daily['dates']), 2)
+        self.assertEqual(sum(
+            daily['data'][date]['openai/gpt-5.5']['tokens_total']
+            for date in daily['dates']
+        ), 1325)
 
     def test_codex_records_support_older_state_without_preview_column(self):
         self._write_codex_fixture(
@@ -1249,11 +1611,22 @@ class DashboardApiTests(unittest.TestCase):
         self.assertLess(html.index('data-days="3"'), html.index('data-days="7"'))
         self.assertIn('class="pill active" data-days="7" aria-pressed="true"', html)
         self.assertIn('class="pill" data-days="30" aria-pressed="false"', html)
+        self.assertIn('data-preset="week"', html)
         self.assertIn('let currentDays = 7;', html)
         self.assertNotIn('let currentDays = 30;', html)
-        self.assertIn("fetch(`/api/overview?days=${rangeParam()}", html)
-        self.assertIn("fetch(`/api/models?days=${rangeParam()}", html)
-        self.assertIn("fetch(`/api/daily?days=${rangeParam()}", html)
+        self.assertIn("fetch(`/api/overview?${rangeQuery()}", html)
+        self.assertIn("fetch(`/api/models?${rangeQuery()}", html)
+        self.assertIn("fetch(`/api/daily?${rangeQuery()}", html)
+        self.assertIn("fetch(`/api/usage-history?${rangeQuery()}", html)
+        self.assertIn('function rangeQuery()', html)
+        self.assertIn('from=${encodeURIComponent(currentFromDate)}&to=${encodeURIComponent(currentToDate)}', html)
+        self.assertIn('id="interval-from"', html)
+        self.assertIn('id="interval-to"', html)
+        self.assertIn('id="range-status"', html)
+        self.assertIn('id="range-error" role="alert"', html)
+        self.assertIn('function applyCustomInterval()', html)
+        self.assertIn('Start date must be on or before end date.', html)
+        self.assertIn('function updateRangeStatus()', html)
         self.assertIn('API-Equivalent Cost', html)
         self.assertLess(html.index('Total Tokens'), html.index('API-Equivalent Cost'))
         self.assertLess(html.index('API-Equivalent Cost'), html.index('Input Tokens'))
@@ -1275,7 +1648,7 @@ class DashboardApiTests(unittest.TestCase):
         self.assertIn('Breakdown: input ${fmtCost(costParts.input)}', html)
         self.assertIn('cache write ${fmtCost(costParts.cacheWrite)}.${partialMeta}', html)
         self.assertIn("const partialMeta = partialTotal > 0 ?", html)
-        self.assertIn("renderChart({ dates: [], models: [], data: {}, top_n: currentTopN, other_count: 0 });\n  renderLegend([]);\n  loadDaily(currentDays);", html)
+        self.assertIn("renderChart({ dates: [], models: [], data: {}, top_n: currentTopN, other_count: 0 });\n  renderLegend([]);\n  loadDaily();", html)
         self.assertNotIn("setStatLoading(true);\n  document.getElementById('chart-note').textContent = 'Loading…';\n  loadDaily(currentDays).finally(() => setStatLoading(false));", html)
         self.assertIn('<meta name="theme-color" content="#08090a">', html)
         self.assertIn('color-scheme: dark', html)
@@ -1603,7 +1976,8 @@ class DashboardApiTests(unittest.TestCase):
         html = response.get_data(as_text=True)
         self.assertIn('className = \'tool-source-summary\'', html)
         self.assertIn('source details', html)
-        self.assertIn('tooltip.textContent = `${sourceType} · Source: ${sourcePath}`', html)
+        self.assertIn('const sourceNote = source.metrics_note', html)
+        self.assertIn('tooltip.textContent = `${sourceType} · Source: ${sourcePath}${sourceNote}`', html)
         self.assertIn('Included in totals', html)
         self.assertIn('No ${fmtPeriod()} token records', html)
         self.assertIn('Source detected · no chart data', html)

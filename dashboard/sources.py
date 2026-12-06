@@ -8,6 +8,8 @@ from pathlib import Path
 
 from . import config
 from .config import display_path
+from .intervals import resolve_bounds
+from .codex import aggregate_codex_models, codex_overview, codex_records
 from .pricing import (
     estimate_cost,
     normalize_model,
@@ -24,33 +26,6 @@ def get_db():
     conn.row_factory = sqlite3.Row
     return conn
 
-def _jsonl_latest_codex_usage(path: str | None) -> tuple[dict | None, int]:
-    """Return latest cumulative Codex token usage and count of token-bearing turns."""
-    if not path or not Path(path).exists():
-        return None, 0
-    latest = None
-    token_events = 0
-    try:
-        with Path(path).open("r", encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                payload = obj.get("payload") if isinstance(obj, dict) else None
-                if not isinstance(payload, dict):
-                    continue
-                info = payload.get("info")
-                if not isinstance(info, dict):
-                    continue
-                usage = info.get("total_token_usage")
-                if isinstance(usage, dict):
-                    latest = usage
-                    token_events += 1
-    except OSError:
-        return None, 0
-    return latest, token_events
-
 def _safe_int(value, default: int | None = 0) -> int | None:
     if value is None:
         return default
@@ -58,133 +33,6 @@ def _safe_int(value, default: int | None = 0) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return default
-
-def codex_records(days: int | None = None) -> list[dict]:
-    """Normalize Codex CLI thread state + JSONL token events into dashboard records.
-
-    Trust boundary: ~/.codex/state_5.sqlite is used for session metadata, while
-    the latest cumulative `total_token_usage` in each rollout JSONL is used for
-    token metrics. Codex records are windowed, grouped, sorted, and displayed by
-    updated_at so a long-lived thread updated inside the selected range does not
-    render on an out-of-range created_at date. Codex reports cached tokens inside
-    `input_tokens`; the dashboard subtracts `cached_input_tokens` so the public
-    input column is comparable with OpenCode's non-cache input. Codex does not
-    expose cache-write tokens in this local format, so cache_write remains None.
-    """
-    if not config.codex_source_available():
-        return []
-
-    since_ms = None
-    if days is not None:
-        since_ms = int((datetime.datetime.now() - datetime.timedelta(days=days)).timestamp() * 1000)
-
-    def _fetch_rows_with_preview(conn, where: str, params: tuple) -> list[sqlite3.Row]:
-        return conn.execute(f"""
-            SELECT
-                id,
-                rollout_path,
-                COALESCE(created_at_ms, created_at * 1000) as created_ms,
-                COALESCE(updated_at_ms, updated_at * 1000) as updated_ms,
-                model_provider,
-                model,
-                title,
-                cwd,
-                preview,
-                tokens_used
-            FROM threads
-            {where}
-            ORDER BY COALESCE(updated_at_ms, updated_at * 1000, created_at_ms, created_at * 1000) DESC
-        """, params).fetchall()
-
-    def _fetch_rows_without_preview(conn, where: str, params: tuple) -> list[sqlite3.Row]:
-        return conn.execute(f"""
-            SELECT
-                id,
-                rollout_path,
-                COALESCE(created_at_ms, created_at * 1000) as created_ms,
-                COALESCE(updated_at_ms, updated_at * 1000) as updated_ms,
-                model_provider,
-                model,
-                title,
-                cwd,
-                tokens_used
-            FROM threads
-            {where}
-            ORDER BY COALESCE(updated_at_ms, updated_at * 1000, created_at_ms, created_at * 1000) DESC
-        """, params).fetchall()
-
-    conn = sqlite3.connect(f"file:{config.CODEX_STATE_PATH}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-    where = "WHERE COALESCE(updated_at_ms, updated_at * 1000, created_at_ms, created_at * 1000) >= ?" if since_ms else ""
-    params = (since_ms,) if since_ms else ()
-    try:
-        try:
-            rows = _fetch_rows_with_preview(conn, where, params)
-        except sqlite3.OperationalError as e:
-            if "no such column: preview" in str(e).lower():
-                rows = _fetch_rows_without_preview(conn, where, params)
-            else:
-                raise
-    finally:
-        conn.close()
-
-    records = []
-    for row in rows:
-        usage, token_events = _jsonl_latest_codex_usage(row["rollout_path"])
-        if not usage:
-            continue
-        raw_input_tokens = _safe_int(usage.get("input_tokens"), None)
-        output_tokens = _safe_int(usage.get("output_tokens"), None)
-        cache_read = _safe_int(usage.get("cached_input_tokens"), None)
-        input_tokens = raw_input_tokens
-        if raw_input_tokens is not None and cache_read is not None:
-            input_tokens = max(0, raw_input_tokens - cache_read)
-        model_id = row["model"] or "unknown"
-        provider = row["model_provider"] or "unknown"
-        provider, model_id = normalize_provider_model(provider, model_id)
-        created_ms = _safe_int(row["created_ms"], 0) or 0
-        updated_ms = _safe_int(row["updated_ms"], created_ms) or created_ms
-        created_dt = datetime.datetime.fromtimestamp(created_ms / 1000) if created_ms else None
-        updated_dt = datetime.datetime.fromtimestamp(updated_ms / 1000) if updated_ms else None
-        records.append({
-            "tool": "Codex CLI",
-            "tool_id": "codex",
-            "tool_color": config.TOOL_COLOR_MAP.get("codex", "#BA68C8"),
-            "source_path": display_path(config.CODEX_SOURCE_PATH),
-            "id": row["id"],
-            "session_id": row["id"],
-            "timestamp": updated_ms,
-            "created": updated_dt.strftime("%Y-%m-%d %H:%M:%S") if updated_dt else None,
-            "created_at": created_dt.strftime("%Y-%m-%d %H:%M:%S") if created_dt else None,
-            "updated": updated_dt.strftime("%Y-%m-%d %H:%M:%S") if updated_dt else None,
-            "date": updated_dt.date().isoformat() if updated_dt else None,
-            "title": row["title"] or (row["preview"] if "preview" in row.keys() else "") or row["id"],
-            "directory": row["cwd"],
-            "provider": provider,
-            "model_id": model_id,
-            "model": f"{provider}/{model_id}",
-            "chart_model_id": f"{provider}/{model_id}",
-            "label": normalize_model(json.dumps({"id": model_id, "providerID": provider}))["label"],
-            "sessions": 1,
-            "messages": token_events,
-            "tokens_input": input_tokens,
-            "raw_tokens_input": raw_input_tokens,
-            "tokens_output": output_tokens,
-            "tokens_total": (input_tokens or 0) + (output_tokens or 0) if input_tokens is not None and output_tokens is not None else None,
-            "tokens_effective_total": effective_token_total(
-                (input_tokens or 0) + (output_tokens or 0) if input_tokens is not None and output_tokens is not None else None,
-                cache_read,
-                None,
-            ),
-            "cache_read": cache_read,
-            "cache_write": None,
-            "cache_write_available": False,
-            "metrics_note": "Codex total_token_usage.input_tokens includes cached input; dashboard input subtracts cached_input_tokens so input/cache read match OpenCode semantics. Cache write is unavailable.",
-            "files_changed": None,
-            "additions": None,
-            "deletions": None,
-        })
-    return records
 
 def _sum_available(records: list[dict], key: str) -> int | None:
     values = [r.get(key) for r in records if r.get(key) is not None]
@@ -217,25 +65,6 @@ def _record_tool_source_totals(records: list[dict], source: dict) -> dict:
         ),
     })
     return item
-
-def codex_overview(days: int | None = None, *, records: list[dict] | None = None) -> dict | None:
-    records = records if records is not None else codex_records(days)
-    if not records:
-        return None
-    dates = sorted({r["date"] for r in records if r.get("date")})
-    total_input = _sum_available(records, "tokens_input") or 0
-    total_output = _sum_available(records, "tokens_output") or 0
-    return {
-        "total_sessions": len({r["session_id"] for r in records}),
-        "total_input": total_input,
-        "total_output": total_output,
-        "total_tokens": total_input + total_output,
-        "cache_read": _sum_available(records, "cache_read") or 0,
-        "cache_write": None,
-        "first_session": dates[0] if dates else None,
-        "last_session": dates[-1] if dates else None,
-    }
-
 
 def _cursor_db() -> sqlite3.Connection:
     conn = sqlite3.connect(f"file:{config.CURSOR_STATE_PATH}?mode=ro", uri=True)
@@ -443,7 +272,12 @@ def _cursor_session_record(composer: dict) -> dict | None:
     }
 
 
-def cursor_records(days: int | None = None) -> list[dict]:
+def cursor_records(
+    days: int | None = None,
+    *,
+    start_ms: int | None = None,
+    end_ms: int | None = None,
+) -> list[dict]:
     """Normalize Cursor composer state into dashboard session records.
 
     Trust boundary: Cursor stores composer sessions in
@@ -457,9 +291,7 @@ def cursor_records(days: int | None = None) -> list[dict]:
     if not config.cursor_source_available():
         return []
 
-    since_ms = None
-    if days is not None:
-        since_ms = int((datetime.datetime.now() - datetime.timedelta(days=days)).timestamp() * 1000)
+    start_ms, end_ms = resolve_bounds(days, start_ms, end_ms)
 
     records = []
     conn = _cursor_db()
@@ -481,7 +313,10 @@ def cursor_records(days: int | None = None) -> list[dict]:
         record = _cursor_session_record(composer)
         if not record:
             continue
-        if since_ms is not None and (record.get("timestamp") or 0) < since_ms:
+        timestamp = record.get("timestamp") or 0
+        if start_ms is not None and timestamp < start_ms:
+            continue
+        if end_ms is not None and timestamp >= end_ms:
             continue
         records.append(record)
 
@@ -537,7 +372,12 @@ def aggregate_cursor_models(days: int | None = 30, *, records: list[dict] | None
         "metrics_note": "Cursor token totals are available from composerData tokenCount fields or prompt/context token totals in newer local records, but trusted model IDs are unavailable locally.",
     }]
 
-def hermes_records(days: int | None = None) -> list[dict]:
+def hermes_records(
+    days: int | None = None,
+    *,
+    start_ms: int | None = None,
+    end_ms: int | None = None,
+) -> list[dict]:
     """Normalize Hermes session rows into dashboard records.
 
     Trust boundary: ~/.hermes/state.db `sessions` is the authoritative source
@@ -549,12 +389,17 @@ def hermes_records(days: int | None = None) -> list[dict]:
     if not config.hermes_source_available():
         return []
 
-    since_ts = None
-    if days is not None:
-        since_ts = (datetime.datetime.now() - datetime.timedelta(days=days)).timestamp()
-
-    where = "WHERE started_at >= ?" if since_ts else ""
-    params = (since_ts,) if since_ts else ()
+    start_ms, end_ms = resolve_bounds(days, start_ms, end_ms)
+    clauses = []
+    params = []
+    if start_ms is not None:
+        clauses.append("started_at >= ?")
+        params.append(start_ms / 1000)
+    if end_ms is not None:
+        clauses.append("started_at < ?")
+        params.append(end_ms / 1000)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params = tuple(params)
     conn = sqlite3.connect(f"file:{config.HERMES_STATE_PATH}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     try:
@@ -781,50 +626,4 @@ def aggregate_hermes_models(days: int | None = 30, *, records: list[dict] | None
                 item["cache_read"],
                 item["cache_write"],
             ))
-    return models
-
-def aggregate_codex_models(days: int | None = 30, *, records: list[dict] | None = None) -> list[dict]:
-    grouped = {}
-    for record in (records if records is not None else codex_records(days)):
-        key = (record["provider"], record["model_id"])
-        agg = grouped.setdefault(key, {
-            "tool": "Codex CLI",
-            "tool_id": "codex",
-            "tool_color": config.TOOL_COLOR_MAP.get("codex", "#BA68C8"),
-            "source_path": display_path(config.CODEX_SOURCE_PATH),
-            "provider": record["provider"],
-            "model_id": record["model_id"],
-            "label": normalize_model(json.dumps({"id": record["model_id"], "providerID": record["provider"]}))["label"],
-            "chart_model_id": record["chart_model_id"],
-            "sessions": 0,
-            "messages": 0,
-            "tokens_input": 0,
-            "tokens_output": 0,
-            "tokens_total": 0,
-            "tokens_effective_total": 0,
-            "cache_read": 0,
-            "cache_write": None,
-            "cache_write_available": False,
-        })
-        agg["sessions"] += 1
-        agg["messages"] += record.get("messages") or 0
-        agg["tokens_input"] += record.get("tokens_input") or 0
-        agg["tokens_output"] += record.get("tokens_output") or 0
-        agg["tokens_total"] += record.get("tokens_total") or 0
-        agg["tokens_effective_total"] += effective_token_total(
-            record.get("tokens_total"),
-            record.get("cache_read"),
-            record.get("cache_write"),
-        )
-        agg["cache_read"] += record.get("cache_read") or 0
-    models = sorted(grouped.values(), key=lambda item: item["tokens_effective_total"], reverse=True)
-    for item in models:
-        item.update(estimate_cost(
-            item["provider"],
-            item["model_id"],
-            item["tokens_input"],
-            item["tokens_output"],
-            item["cache_read"],
-            0,
-        ))
     return models

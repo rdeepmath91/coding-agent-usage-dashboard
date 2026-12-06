@@ -11,6 +11,10 @@ Right now the active sources are:
 - Hermes via `~/.hermes/state.db`
 - Cursor IDE Composer via local global storage, defaulting to `~/.config/Cursor/User/globalStorage/state.vscdb` on Linux and `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` on macOS
 
+Codex interval totals come from timestamped rollout usage events inside the
+selected range. Repeated cumulative snapshots are deduplicated, so a
+long-lived thread does not pull older usage into a recent window.
+
 ## Setup
 
 ### 1. Install uv
@@ -102,3 +106,15 @@ Usage History shows recent sessions with source, date, model, title, and token d
 - Cursor token totals come from Cursor IDE Composer `composerData` assistant-bubble `tokenCount` fields, or from `promptTokenBreakdown.totalUsedTokens` / `contextTokensUsed` when newer local records omit bubble counts; trusted Cursor cache metrics and model IDs remain unavailable locally. Cursor Agent CLI chats under `~/.cursor` are not counted as token totals.
 
 See [source contracts](docs/source-contracts.md) for adapter-specific field and token rules.
+
+## Date ranges
+
+The dashboard range control supports rolling presets (`3d`, `7d`, `30d`, `90d`, `All`), a `This week` preset that runs from Monday through today in local time, and custom `From`/`To` dates. Custom dates are inclusive at both ends.
+
+The APIs accept the same selection:
+
+- `days=N` or `days=all` for rolling windows
+- `preset=week` for Monday through today in the server's local timezone
+- `from=YYYY-MM-DD&to=YYYY-MM-DD` for an inclusive calendar interval
+
+Invalid, incomplete, or reversed intervals return HTTP 400. `/api/overview`, `/api/models`, `/api/daily`, `/api/usage-history`, and the `/api/history` alias apply the selected interval to their results.
