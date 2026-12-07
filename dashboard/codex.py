@@ -247,7 +247,7 @@ def _collect_deltas(events: list[dict]) -> list[dict]:
         if ident is not None:
             if ident in seen:
                 # duplicate cumulative snapshot / duplicate record: no token delta, but still an event
-                # keep a zero marker? no, better count as message by not emitting? 
+                # keep a zero marker? no, better count as message by not emitting?
                 # The tests expect deduped repeated records to not add tokens but to count as one
                 # message only when distinct? "deduped" test expects messages==2 for 3 raw records
                 # where 2 are duplicates. So duplicates should be dropped entirely.

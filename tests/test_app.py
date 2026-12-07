@@ -721,6 +721,38 @@ class DashboardApiTests(unittest.TestCase):
         self.assertEqual(other['cache_read'], 0)
         self.assertEqual(other['cache_write'], 0)
 
+    def test_daily_sparse_models_keep_zero_buckets_and_selection_semantics(self):
+        def row(day, model, total, cache=0):
+            return {
+                'date': day, 'chart_model_id': f'p/{model}', 'label': model,
+                'model_id': model, 'provider': 'p', 'sessions': 1, 'messages': 1,
+                'tokens_input': total, 'tokens_output': 0, 'tokens_total': total,
+                'cache_read': cache, 'cache_write': 0,
+            }
+
+        rows = [row('2026-01-01', 'a', 20), row('2026-01-02', 'b', 10, 10),
+                row('2026-01-03', 'c', 5)]
+        zero = dict.fromkeys(('sessions', 'messages', 'tokens_input', 'tokens_output',
+                              'tokens_total', 'tokens_effective_total', 'cache_read', 'cache_write'), 0)
+        payload = build_daily_from_model_records(rows, 1, None, None)
+        self.assertEqual([model['id'] for model in payload['models']], ['p/a', 'other'])
+        self.assertEqual(payload['other_count'], 2)
+        self.assertEqual(payload['data']['2026-01-02']['p/a'], zero)
+        self.assertEqual(payload['data']['2026-01-01']['other'], zero)
+        self.assertEqual(payload['data']['2026-01-02']['other']['cache_read'], 10)
+        self.assertEqual(payload['models'][1]['tokens_effective_total'], 25)
+
+        selected = build_daily_from_model_records(rows, 1, 'p/b', None)
+        self.assertEqual(selected['selected_model_id'], 'p/b')
+        self.assertEqual(selected['models'][0]['rank'], 2)
+        self.assertEqual(selected['data']['2026-01-01']['p/b'], zero)
+        self.assertNotIn('other', selected['data']['2026-01-03'])
+
+        missing = build_daily_from_model_records(rows, 1, 'p/missing', None)
+        self.assertIsNone(missing['selected_model_id'])
+        self.assertEqual(missing['other_count'], 0)
+        self.assertNotIn('other', missing['data']['2026-01-02'])
+
     def test_daily_ordering_uses_effective_tokens(self):
         payload = build_daily_from_model_records([
             {
