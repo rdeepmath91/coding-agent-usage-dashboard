@@ -1809,14 +1809,19 @@ function clearRangeInputs() {
   document.getElementById('interval-to').value = '';
 }
 
+let rangeRefreshId = 0;
 function loadRange() {
+  const refreshId = ++rangeRefreshId;
+  const query = rangeQuery();
   setStatLoading(true);
   document.getElementById('chart-note').textContent = 'Loading…';
   clearNode(document.getElementById('model-table-body'));
   renderChart({ dates: [], models: [], data: {}, top_n: currentTopN, other_count: 0 });
   renderLegend([]);
   updateRangeStatus();
-  loadAll().finally(() => setStatLoading(false));
+  loadAll(refreshId, query).finally(() => {
+    if (refreshId === rangeRefreshId) setStatLoading(false);
+  });
 }
 
 function applyDaysRange(days, button) {
@@ -1921,14 +1926,20 @@ document.getElementById('clear-chart-filter').addEventListener('click', () => {
 document.getElementById('app-update-button').addEventListener('click', updateApp);
 
 // ── Load everything ─────────────────────────────────────────────────────────
-async function loadAll() {
-  await Promise.all([loadOverview(), loadModels(), loadDaily(), loadHistory()]);
+async function loadAll(refreshId = rangeRefreshId, query = rangeQuery()) {
+  await Promise.all([
+    loadOverview(refreshId, query),
+    loadModels(refreshId, query),
+    loadDaily(refreshId, query),
+    loadHistory(refreshId, query),
+  ]);
 }
 
-async function loadOverview() {
+async function loadOverview(refreshId = rangeRefreshId, query = rangeQuery()) {
   try {
-    const r = await fetch(`/api/overview?${rangeQuery()}${simulateQuerySuffix()}`);
+    const r = await fetch(`/api/overview?${query}${simulateQuerySuffix()}`);
     const d = await r.json();
+    if (refreshId !== rangeRefreshId) return;
     currentOverview = d;
 
     const sessionTokens = Number(d.session_tokens ?? ((d.non_cache_input || 0) + (d.total_output || 0)));
@@ -1975,10 +1986,11 @@ async function loadOverview() {
   }
 }
 
-async function loadModels() {
+async function loadModels(refreshId = rangeRefreshId, query = rangeQuery()) {
   try {
-    const r = await fetch(`/api/models?${rangeQuery()}${simulateQuerySuffix()}`);
+    const r = await fetch(`/api/models?${query}${simulateQuerySuffix()}`);
     const models = await r.json();
+    if (refreshId !== rangeRefreshId) return;
     currentModels = Array.isArray(models) ? models : [];
     updateCostCard(currentModels);
     renderModelTable(currentModels);
@@ -2130,12 +2142,13 @@ function renderModelTable(models = currentModels) {
   updateChartFilterUi();
 }
 
-async function loadDaily() {
+async function loadDaily(refreshId = rangeRefreshId, query = rangeQuery()) {
   try {
     const selectedModelParam = selectedChartModelId ? `&model_id=${encodeURIComponent(selectedChartModelId)}` : '';
     const selectedToolParam = selectedChartToolId ? `&tool_id=${encodeURIComponent(selectedChartToolId)}` : '';
-    const r = await fetch(`/api/daily?${rangeQuery()}&top_n=${currentTopN}${selectedModelParam}${selectedToolParam}${simulateQuerySuffix()}`);
+    const r = await fetch(`/api/daily?${query}&top_n=${currentTopN}${selectedModelParam}${selectedToolParam}${simulateQuerySuffix()}`);
     const data = await r.json().catch(() => null);
+    if (refreshId !== rangeRefreshId) return;
 
     if (!r.ok) {
       const fallback = {
@@ -2189,6 +2202,7 @@ async function loadDaily() {
       ? `Source focus: ${selectedChartToolLabel || selectedChartToolId} · click Clear filter to restore all sources`
       : `Daily volume includes cached input (top ${safeData.top_n} models by effective volume) · ${safeData.other_count || 0} long-tail models grouped as Other`;
   } catch(e) {
+    if (refreshId !== rangeRefreshId) return;
     console.error('daily', e);
     renderChart({ dates: [], models: [], data: {}, top_n: currentTopN, other_count: 0 });
     renderLegend([]);
@@ -2484,10 +2498,11 @@ function renderLegend(models) {
   });
 }
 
-async function loadHistory() {
+async function loadHistory(refreshId = rangeRefreshId, query = rangeQuery()) {
   try {
-    const r = await fetch(`/api/usage-history?${rangeQuery()}&limit=30${simulateQuerySuffix()}`);
+    const r = await fetch(`/api/usage-history?${query}&limit=30${simulateQuerySuffix()}`);
     const sessions = await r.json();
+    if (refreshId !== rangeRefreshId) return;
 
     const tbody = document.getElementById('history-table-body');
     if (!sessions.length) {
@@ -2540,6 +2555,7 @@ async function loadHistory() {
       tbody.appendChild(row);
     });
   } catch(e) {
+    if (refreshId !== rangeRefreshId) return;
     console.error('history', e);
   }
 }

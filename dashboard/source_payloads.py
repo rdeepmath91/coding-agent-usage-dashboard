@@ -203,6 +203,7 @@ def build_models_payload(snapshot: dict) -> list[dict]:
     for rank, model in enumerate(models, start=1):
         model["rank"] = rank
         model["color"] = chart_color(rank - 1, model.get("model_id", ""), model.get("provider", ""))
+        model.pop("session_ids", None)
     return models
 
 

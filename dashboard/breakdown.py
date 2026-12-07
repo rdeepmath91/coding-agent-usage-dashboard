@@ -112,13 +112,19 @@ def build_harness_model_breakdown(model_rows: list[dict], days: int | None) -> d
             "tokens_total": 0,
             "tokens_effective_total": 0,
             "models_count": 0,
+            "_session_ids": set(),
+            "_has_session_ids": True,
             "input_available": False,
             "output_available": False,
             "cache_read_available": False,
             "cache_write_available": False,
             "models": [],
         })
-        h["sessions"] += _n(row.get("sessions"))
+        session_ids = row.get("session_ids")
+        if session_ids is None:
+            h["_has_session_ids"] = False
+        else:
+            h["_session_ids"].update(session_ids)
         h["messages"] += _n(row.get("messages"))
         h["tokens_input"] += _n(row.get("tokens_input"))
         h["tokens_output"] += _n(row.get("tokens_output"))
@@ -141,9 +147,22 @@ def build_harness_model_breakdown(model_rows: list[dict], days: int | None) -> d
         ordered.append(h)
     for h in ordered:
         h["models"].sort(key=lambda r: (_n(r.get("tokens_effective_total")), _n(r.get("tokens_total"))), reverse=True)
+        if h["_has_session_ids"]:
+            h["sessions"] = len(h["_session_ids"])
+        elif h["models_count"] == 1:
+            h["sessions"] = _n(h["models"][0].get("sessions"))
+        else:
+            h["sessions"] = None
+        h.pop("_session_ids")
+        h.pop("_has_session_ids")
+        for model in h["models"]:
+            model.pop("session_ids", None)
+
+    for row in rows:
+        row.pop("session_ids", None)
 
     totals = {
-        "sessions": sum(h["sessions"] for h in ordered),
+        "sessions": sum(h["sessions"] or 0 for h in ordered),
         "messages": sum(h["messages"] for h in ordered),
         "tokens_input": sum(h["tokens_input"] for h in ordered),
         "tokens_output": sum(h["tokens_output"] for h in ordered),

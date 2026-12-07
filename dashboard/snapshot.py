@@ -147,7 +147,9 @@ def _load_opencode_sessions(
     start_ms: int | None = None,
     end_ms: int | None = None,
 ) -> list[dict]:
-    where, params = _range_clause(days, start_ms, end_ms)
+    where, params = _range_clause(days, start_ms, end_ms, "m.time_created")
+    activity_clause = f" AND {where.removeprefix('WHERE')}" if where else ""
+    activity_clause += " AND json_valid(m.data) AND json_extract(m.data, '$.role') = 'assistant' AND json_extract(m.data, '$.modelID') IS NOT NULL"
     conn = get_db()
     try:
         rows = conn.execute(f"""
@@ -163,8 +165,12 @@ def _load_opencode_sessions(
                 summary_deletions,
                 time_created,
                 time_updated
-            FROM session
-            {where}
+            FROM session s
+            WHERE EXISTS (
+                SELECT 1 FROM message m
+                WHERE m.session_id = s.id
+                  {activity_clause.removeprefix('WHERE')}
+            )
             ORDER BY time_created DESC
         """, params).fetchall()
     finally:
@@ -238,6 +244,7 @@ def _load_opencode_snapshot(
     daily_groups: dict[tuple[str, str, str], dict] = {}
     session_models: dict[str, set[str]] = defaultdict(set)
     session_message_counts: dict[str, int] = defaultdict(int)
+    session_token_totals: dict[str, dict[str, int]] = defaultdict(lambda: {"tokens_input": 0, "tokens_output": 0})
     model_meta_cache: dict[tuple[str, str], dict] = {}
 
     for row in messages:
@@ -301,6 +308,8 @@ def _load_opencode_snapshot(
 
         session_models[session_id].add(f"{provider}/{model_id}")
         session_message_counts[session_id] += 1
+        session_token_totals[session_id]["tokens_input"] += tokens_input
+        session_token_totals[session_id]["tokens_output"] += tokens_output
 
     session_dates = [date for date in session_dates if date]
     if session_dates:
@@ -336,6 +345,7 @@ def _load_opencode_snapshot(
             "tokens_output": group["tokens_output"],
             "tokens_total": total,
             "tokens_effective_total": group["tokens_effective_total"],
+            "session_ids": sorted(group["session_ids"]),
             "cache_read": cache_read,
             "cache_write": cache_write,
             "cache_write_available": True,
@@ -394,9 +404,9 @@ def _load_opencode_snapshot(
             "directory": row["directory"],
             "model": model_label,
             "messages": session_message_counts.get(session_id, 0),
-            "tokens_input": _safe_int(row.get("tokens_input"), 0),
-            "tokens_output": _safe_int(row.get("tokens_output"), 0),
-            "tokens_total": _safe_int(row.get("tokens_input"), 0) + _safe_int(row.get("tokens_output"), 0),
+            "tokens_input": session_token_totals[session_id]["tokens_input"],
+            "tokens_output": session_token_totals[session_id]["tokens_output"],
+            "tokens_total": sum(session_token_totals[session_id].values()),
             "files_changed": _safe_int(row.get("summary_files"), 0),
             "additions": _safe_int(row.get("summary_additions"), 0),
             "deletions": _safe_int(row.get("summary_deletions"), 0),

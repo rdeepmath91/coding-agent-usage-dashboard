@@ -186,13 +186,106 @@ def _event_identity(event: dict) -> tuple | None:
         return ("response_id", rid)
     total = event.get("total")
     delta = event.get("delta")
-    if total or delta:
-        def sig(d):
-            if not d:
+    timestamp = event.get("timestamp_ms")
+    if (total or delta) and timestamp is not None:
+        def signature(fields):
+            if not fields:
                 return None
-            return tuple((k, d.get(k)) for k in ("raw_input_tokens", "output_tokens", "cache_read_tokens"))
-        return ("signature", sig(total), sig(delta), event.get("kind"))
+            return tuple((key, fields.get(key)) for key in ("raw_input_tokens", "output_tokens", "cache_read_tokens"))
+        return ("snapshot", timestamp, event.get("kind"), signature(total), signature(delta))
     return None
+
+
+_USAGE_FIELDS = {"input_tokens": None, "output_tokens": None, "cached_input_tokens": None}
+_INFO_FIELDS = {
+    "total_token_usage": _USAGE_FIELDS,
+    "thread_token_usage": _USAGE_FIELDS,
+    "last_token_usage": _USAGE_FIELDS,
+    "usage": _USAGE_FIELDS,
+}
+_PAYLOAD_FIELDS = {
+    "type": None,
+    "timestamp": None,
+    "response_id": None,
+    "thread_token_usage": _USAGE_FIELDS,
+    "total_token_usage": _USAGE_FIELDS,
+    "turn_token_usage": _USAGE_FIELDS,
+    "usage": _USAGE_FIELDS,
+    "last_token_usage": _USAGE_FIELDS,
+    "info": _INFO_FIELDS,
+}
+_EVENT_FIELDS = {"timestamp": None, "type": None, "payload": _PAYLOAD_FIELDS}
+
+
+def _skip_json_value(text: str, pos: int) -> int:
+    while pos < len(text) and text[pos].isspace():
+        pos += 1
+    if pos >= len(text):
+        raise ValueError("Missing JSON value")
+    if text[pos] == '"':
+        pos += 1
+        while pos < len(text):
+            if text[pos] == "\\":
+                pos += 2
+            elif text[pos] == '"':
+                return pos + 1
+            else:
+                pos += 1
+        raise ValueError("Unterminated JSON string")
+    if text[pos] in "[{":
+        opening = text[pos]
+        closing = "]" if opening == "[" else "}"
+        pos += 1
+        while True:
+            while pos < len(text) and (text[pos].isspace() or text[pos] in ",:"):
+                pos += 1
+            if pos >= len(text):
+                raise ValueError("Unterminated JSON container")
+            if text[pos] == closing:
+                return pos + 1
+            if opening == "{" and text[pos] == '"':
+                pos = _skip_json_value(text, pos)
+                while pos < len(text) and text[pos].isspace():
+                    pos += 1
+                if pos >= len(text) or text[pos] != ":":
+                    raise ValueError("Invalid JSON object")
+                pos += 1
+            pos = _skip_json_value(text, pos)
+    while pos < len(text) and text[pos] not in ",}] \t\r\n":
+        pos += 1
+    return pos
+
+
+def _decode_selected_object(text: str, pos: int, fields: dict) -> tuple[dict, int]:
+    decoder = json.JSONDecoder()
+    while pos < len(text) and text[pos].isspace():
+        pos += 1
+    if pos >= len(text) or text[pos] != "{":
+        raise ValueError("Expected JSON object")
+    result = {}
+    pos += 1
+    while True:
+        while pos < len(text) and (text[pos].isspace() or text[pos] == ","):
+            pos += 1
+        if pos >= len(text):
+            raise ValueError("Unterminated JSON object")
+        if text[pos] == "}":
+            return result, pos + 1
+        key, pos = decoder.raw_decode(text, pos)
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        if pos >= len(text) or text[pos] != ":":
+            raise ValueError("Invalid JSON object")
+        pos += 1
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        selector = fields.get(key, ...)
+        if selector is ...:
+            pos = _skip_json_value(text, pos)
+        elif selector is None:
+            result[key], pos = decoder.raw_decode(text, pos)
+        else:
+            result[key], pos = _decode_selected_object(text, pos, selector)
 
 
 def _iter_codex_usage_events(path: str | None) -> list[dict]:
@@ -209,8 +302,8 @@ def _iter_codex_usage_events(path: str | None) -> list[dict]:
                 if not _line_has_usage(line):
                     continue
                 try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
+                    obj, _ = _decode_selected_object(line, 0, _EVENT_FIELDS)
+                except (json.JSONDecodeError, ValueError):
                     continue
                 if not isinstance(obj, dict):
                     continue
@@ -238,7 +331,7 @@ def _iter_codex_usage_events(path: str | None) -> list[dict]:
     # preserve file order; timestamps may be missing but usually present
     return events
 
-def _collect_deltas(events: list[dict]) -> list[dict]:
+def _collect_deltas(events: list[dict], *, include_unanchored_total: bool = True) -> list[dict]:
     """Convert raw events to per-event positive deltas, deduping repeats."""
     deduped: list[dict] = []
     seen: set[tuple] = set()
@@ -247,7 +340,7 @@ def _collect_deltas(events: list[dict]) -> list[dict]:
         if ident is not None:
             if ident in seen:
                 # duplicate cumulative snapshot / duplicate record: no token delta, but still an event
-                # keep a zero marker? no, better count as message by not emitting? 
+                # keep a zero marker? no, better count as message by not emitting?
                 # The tests expect deduped repeated records to not add tokens but to count as one
                 # message only when distinct? "deduped" test expects messages==2 for 3 raw records
                 # where 2 are duplicates. So duplicates should be dropped entirely.
@@ -266,18 +359,15 @@ def _collect_deltas(events: list[dict]) -> list[dict]:
         if total and _has_any_token_value(total):
             computed = _delta_from_totals(total, prev_total)
             if not saw_total:
-                # No baseline. Prefer explicit reported delta when present (compaction/truncation),
-                # otherwise fall back to the cumulative total.
                 if reported_delta and _has_any_token_value(reported_delta):
                     delta = reported_delta
-                else:
-                    delta = computed  # equals total when prev_total is None
+                elif include_unanchored_total:
+                    delta = computed
             else:
                 if computed and _has_any_token_value(computed) and not _is_zero_delta(computed):
                     delta = computed
                 elif reported_delta and _has_any_token_value(reported_delta) and _is_zero_delta(computed):
-                    # duplicate cumulative snapshot with a repeated reported delta
-                    delta = None
+                    delta = reported_delta
                 else:
                     delta = computed
             prev_total = total
@@ -289,7 +379,7 @@ def _collect_deltas(events: list[dict]) -> list[dict]:
         if not nd or not _has_any_token_value(nd) or _is_zero_delta(nd):
             # For the first cumulative snapshot with no baseline and no reported delta,
             # fall back to the cumulative total as the delta (session started at/after compaction).
-            if total and _has_any_token_value(total) and not saw_total and not (reported_delta and _has_any_token_value(reported_delta)):
+            if total and _has_any_token_value(total) and not saw_total and include_unanchored_total and not (reported_delta and _has_any_token_value(reported_delta)):
                 nd = _normalize_delta(total)
             else:
                 continue
@@ -410,7 +500,10 @@ def codex_records(
     records: list[dict] = []
     for row in rows:
         events = _iter_codex_usage_events(row["rollout_path"])
-        deltas = _collect_deltas(events)
+        deltas = _collect_deltas(
+            events,
+            include_unanchored_total=start_ms is None and end_ms is None,
+        )
         # filter by event timestamp
         filtered: list[dict] = []
         for ev in deltas:
@@ -562,7 +655,8 @@ def aggregate_codex_models(days: int | None = 30, *, records: list[dict] | None 
         agg["cache_read"] += record.get("cache_read") or 0
     models = []
     for item in grouped.values():
-        item["sessions"] = len(item.pop("_session_ids"))
+        item["session_ids"] = sorted(item.pop("_session_ids"))
+        item["sessions"] = len(item["session_ids"])
         item.update(estimate_cost(
             item["provider"],
             item["model_id"],
