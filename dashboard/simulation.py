@@ -30,17 +30,29 @@ def empty_totals() -> dict:
     }
 
 
-def build_simulated_dataset(days: int | None = 31) -> dict:
+def build_simulated_dataset(
+    days: int | None = 31,
+    *,
+    start_date: datetime.date | None = None,
+    end_date: datetime.date | None = None,
+) -> dict:
     """Deterministic synthetic data for UI checks and screenshots."""
-    window_days = days or 31
-    window_days = max(7, min(window_days, 120))
     rng = random.Random(20260527)
     today = datetime.date.today()
-    start = today - datetime.timedelta(days=window_days - 1)
-    date_keys = [
-        (start + datetime.timedelta(days=i)).isoformat()
-        for i in range(window_days)
-    ]
+    if start_date is not None and end_date is not None and end_date >= start_date:
+        date_keys = [
+            (start_date + datetime.timedelta(days=i)).isoformat()
+            for i in range((end_date - start_date).days + 1)
+        ]
+        window_days = len(date_keys)
+    else:
+        window_days = days or 31
+        window_days = max(7, min(window_days, 120))
+        start = today - datetime.timedelta(days=window_days - 1)
+        date_keys = [
+            (start + datetime.timedelta(days=i)).isoformat()
+            for i in range(window_days)
+        ]
 
     model_specs = [
         {"tool": "OpenCode", "tool_id": "opencode", "provider": "opencode", "model_id": "deepseek-v4-flash-free", "base": 210_000, "burst": 2.1, "session_ratio": 0.20},
@@ -65,6 +77,7 @@ def build_simulated_dataset(days: int | None = 31) -> dict:
     }
     history = []
     session_counter = 0
+    model_session_ids: dict[str, set[str]] = {}
 
     for index, dt in enumerate(date_keys):
         daily[dt] = {}
@@ -96,6 +109,10 @@ def build_simulated_dataset(days: int | None = 31) -> dict:
             messages = max(sessions, int(sessions * (1.6 + rng.random() * 1.7))) if total_tokens else 0
 
             chart_model_id = f'{spec["provider"]}/{spec["model_id"]}'
+            model_session_ids.setdefault(chart_model_id, set()).update(
+                f"sim-session:{spec['tool_id']}:{dt}:{chart_model_id}:{session_index}"
+                for session_index in range(sessions)
+            )
             daily[dt][chart_model_id] = {
                 "sessions": sessions,
                 "messages": messages,
@@ -167,6 +184,7 @@ def build_simulated_dataset(days: int | None = 31) -> dict:
             "chart_model_id": chart_model_id,
             "rank": rank + 1,
             "sessions": aggregate["sessions"],
+            "session_ids": sorted(model_session_ids.get(chart_model_id, set())),
             "messages": aggregate["messages"],
             "tokens_input": aggregate["tokens_input"],
             "tokens_output": aggregate["tokens_output"],

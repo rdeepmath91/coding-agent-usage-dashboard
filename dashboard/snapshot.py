@@ -15,13 +15,12 @@ from time import perf_counter
 
 from . import config as dashboard_config
 from .config import display_path
+from .intervals import resolve_bounds
 from .pricing import chart_color, estimate_cost, normalize_model
+from .codex import aggregate_codex_models, codex_overview, codex_records
 from .sources import (
-    aggregate_codex_models,
     aggregate_cursor_models,
     aggregate_hermes_models,
-    codex_overview,
-    codex_records,
     cursor_overview,
     cursor_records,
     get_db,
@@ -86,16 +85,26 @@ def _codex_rollout_signatures() -> tuple[tuple[str, int | None, int | None], ...
     return signatures
 
 
-def _snapshot_relative_range_bucket(days: int | None) -> int | None:
-    if days is None:
+def _snapshot_relative_range_bucket(
+    days: int | None,
+    start_ms: int | None,
+    end_ms: int | None,
+) -> int | None:
+    if days is None or start_ms is not None or end_ms is not None:
         return None
     return int(time.time() // SNAPSHOT_RELATIVE_RANGE_TTL_SECONDS)
 
 
-def _snapshot_key(days: int | None) -> tuple:
+def _snapshot_key(
+    days: int | None,
+    start_ms: int | None = None,
+    end_ms: int | None = None,
+) -> tuple:
     return (
         days,
-        _snapshot_relative_range_bucket(days),
+        start_ms,
+        end_ms,
+        _snapshot_relative_range_bucket(days, start_ms, end_ms),
         *_sqlite_live_signatures(dashboard_config.DB_PATH),
         *_sqlite_live_signatures(dashboard_config.CODEX_STATE_PATH),
         *_codex_rollout_signatures(),
@@ -105,13 +114,23 @@ def _snapshot_key(days: int | None) -> tuple:
     )
 
 
-def _since_clause(days: int | None) -> tuple[str, tuple]:
-    if days is None:
-        return "", ()
-    since = (
-        datetime.datetime.now() - datetime.timedelta(days=days)
-    ).timestamp() * 1000
-    return "WHERE time_created >= ?", (since,)
+def _range_clause(
+    days: int | None,
+    start_ms: int | None,
+    end_ms: int | None,
+    column: str = "time_created",
+) -> tuple[str, tuple]:
+    start_ms, end_ms = resolve_bounds(days, start_ms, end_ms)
+    clauses = []
+    params = []
+    if start_ms is not None:
+        clauses.append(f"{column} >= ?")
+        params.append(start_ms)
+    if end_ms is not None:
+        clauses.append(f"{column} < ?")
+        params.append(end_ms)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    return where, tuple(params)
 
 
 def _safe_int(value, default: int = 0) -> int:
@@ -123,8 +142,14 @@ def _safe_int(value, default: int = 0) -> int:
         return default
 
 
-def _load_opencode_sessions(days: int | None) -> list[dict]:
-    where, params = _since_clause(days)
+def _load_opencode_sessions(
+    days: int | None,
+    start_ms: int | None = None,
+    end_ms: int | None = None,
+) -> list[dict]:
+    where, params = _range_clause(days, start_ms, end_ms, "m.time_created")
+    activity_clause = f" AND {where.removeprefix('WHERE')}" if where else ""
+    activity_clause += " AND json_valid(m.data) AND json_extract(m.data, '$.role') = 'assistant' AND json_extract(m.data, '$.modelID') IS NOT NULL"
     conn = get_db()
     try:
         rows = conn.execute(f"""
@@ -140,8 +165,12 @@ def _load_opencode_sessions(days: int | None) -> list[dict]:
                 summary_deletions,
                 time_created,
                 time_updated
-            FROM session
-            {where}
+            FROM session s
+            WHERE EXISTS (
+                SELECT 1 FROM message m
+                WHERE m.session_id = s.id
+                  {activity_clause.removeprefix('WHERE')}
+            )
             ORDER BY time_created DESC
         """, params).fetchall()
     finally:
@@ -149,9 +178,12 @@ def _load_opencode_sessions(days: int | None) -> list[dict]:
     return [dict(row) for row in rows]
 
 
-def _load_opencode_messages(days: int | None) -> list[dict]:
-    where, params = _since_clause(days)
-    msg_where = where.replace("time_created", "m.time_created")
+def _load_opencode_messages(
+    days: int | None,
+    start_ms: int | None = None,
+    end_ms: int | None = None,
+) -> list[dict]:
+    msg_where, params = _range_clause(days, start_ms, end_ms, "m.time_created")
     conn = get_db()
     try:
         rows = conn.execute(f"""
@@ -177,9 +209,13 @@ def _load_opencode_messages(days: int | None) -> list[dict]:
     return [dict(row) for row in rows]
 
 
-def _load_opencode_snapshot(days: int | None) -> dict:
-    sessions = _load_opencode_sessions(days)
-    messages = _load_opencode_messages(days)
+def _load_opencode_snapshot(
+    days: int | None,
+    start_ms: int | None = None,
+    end_ms: int | None = None,
+) -> dict:
+    sessions = _load_opencode_sessions(days, start_ms, end_ms)
+    messages = _load_opencode_messages(days, start_ms, end_ms)
 
     overview = {
         "total_sessions": len(sessions),
@@ -208,6 +244,7 @@ def _load_opencode_snapshot(days: int | None) -> dict:
     daily_groups: dict[tuple[str, str, str], dict] = {}
     session_models: dict[str, set[str]] = defaultdict(set)
     session_message_counts: dict[str, int] = defaultdict(int)
+    session_token_totals: dict[str, dict[str, int]] = defaultdict(lambda: {"tokens_input": 0, "tokens_output": 0})
     model_meta_cache: dict[tuple[str, str], dict] = {}
 
     for row in messages:
@@ -271,6 +308,8 @@ def _load_opencode_snapshot(days: int | None) -> dict:
 
         session_models[session_id].add(f"{provider}/{model_id}")
         session_message_counts[session_id] += 1
+        session_token_totals[session_id]["tokens_input"] += tokens_input
+        session_token_totals[session_id]["tokens_output"] += tokens_output
 
     session_dates = [date for date in session_dates if date]
     if session_dates:
@@ -306,6 +345,7 @@ def _load_opencode_snapshot(days: int | None) -> dict:
             "tokens_output": group["tokens_output"],
             "tokens_total": total,
             "tokens_effective_total": group["tokens_effective_total"],
+            "session_ids": sorted(group["session_ids"]),
             "cache_read": cache_read,
             "cache_write": cache_write,
             "cache_write_available": True,
@@ -364,9 +404,9 @@ def _load_opencode_snapshot(days: int | None) -> dict:
             "directory": row["directory"],
             "model": model_label,
             "messages": session_message_counts.get(session_id, 0),
-            "tokens_input": _safe_int(row.get("tokens_input"), 0),
-            "tokens_output": _safe_int(row.get("tokens_output"), 0),
-            "tokens_total": _safe_int(row.get("tokens_input"), 0) + _safe_int(row.get("tokens_output"), 0),
+            "tokens_input": session_token_totals[session_id]["tokens_input"],
+            "tokens_output": session_token_totals[session_id]["tokens_output"],
+            "tokens_total": sum(session_token_totals[session_id].values()),
             "files_changed": _safe_int(row.get("summary_files"), 0),
             "additions": _safe_int(row.get("summary_additions"), 0),
             "deletions": _safe_int(row.get("summary_deletions"), 0),
@@ -380,27 +420,31 @@ def _load_opencode_snapshot(days: int | None) -> dict:
     }
 
 
-def _build_snapshot(days: int | None) -> dict:
+def _build_snapshot(
+    days: int | None,
+    start_ms: int | None = None,
+    end_ms: int | None = None,
+) -> dict:
     started = perf_counter()
-    snapshot = {"days": days}
+    snapshot = {"days": days, "start_ms": start_ms, "end_ms": end_ms}
     opencode_started = perf_counter()
-    snapshot["opencode"] = _load_opencode_snapshot(days)
+    snapshot["opencode"] = _load_opencode_snapshot(days, start_ms, end_ms)
     _profile(f"snapshot opencode days={days}", opencode_started)
 
     codex_started = perf_counter()
-    snapshot["codex_records"] = codex_records(days)
+    snapshot["codex_records"] = codex_records(days, start_ms=start_ms, end_ms=end_ms)
     snapshot["codex_overview"] = codex_overview(days, records=snapshot["codex_records"])
     snapshot["codex_models"] = aggregate_codex_models(days, records=snapshot["codex_records"])
     _profile(f"snapshot codex days={days}", codex_started)
 
     hermes_started = perf_counter()
-    snapshot["hermes_records"] = hermes_records(days)
+    snapshot["hermes_records"] = hermes_records(days, start_ms=start_ms, end_ms=end_ms)
     snapshot["hermes_overview"] = hermes_overview(days, records=snapshot["hermes_records"])
     snapshot["hermes_models"] = aggregate_hermes_models(days, records=snapshot["hermes_records"])
     _profile(f"snapshot hermes days={days}", hermes_started)
 
     cursor_started = perf_counter()
-    snapshot["cursor_records"] = cursor_records(days)
+    snapshot["cursor_records"] = cursor_records(days, start_ms=start_ms, end_ms=end_ms)
     snapshot["cursor_overview"] = cursor_overview(days, records=snapshot["cursor_records"])
     snapshot["cursor_models"] = aggregate_cursor_models(days, records=snapshot["cursor_records"])
     _profile(f"snapshot cursor days={days}", cursor_started)
@@ -409,9 +453,13 @@ def _build_snapshot(days: int | None) -> dict:
     return snapshot
 
 
-def load_dashboard_snapshot(days: int | None) -> dict:
+def load_dashboard_snapshot(
+    days: int | None,
+    start_ms: int | None = None,
+    end_ms: int | None = None,
+) -> dict:
     """Return a cached snapshot for the current source file state and range."""
-    key = _snapshot_key(days)
+    key = _snapshot_key(days, start_ms, end_ms)
     with _SNAPSHOT_LOCK:
         cached = _SNAPSHOT_CACHE.get(key)
         if cached is not None:
@@ -434,10 +482,10 @@ def load_dashboard_snapshot(days: int | None) -> dict:
             if cached is not None:
                 _SNAPSHOT_CACHE.move_to_end(key)
                 return cached
-        return load_dashboard_snapshot(days)
+        return load_dashboard_snapshot(days, start_ms, end_ms)
 
     try:
-        snapshot = _build_snapshot(days)
+        snapshot = _build_snapshot(days, start_ms, end_ms)
     except Exception:
         with _SNAPSHOT_LOCK:
             inflight = _SNAPSHOT_IN_FLIGHT.pop(key, None)

@@ -869,6 +869,52 @@
     border-color: var(--accent);
     outline: none;
   }
+  .range-interval input {
+    width: 150px;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border);
+    color: var(--text-primary);
+    padding: 8px 10px;
+    border-radius: var(--radius);
+    font: inherit;
+  }
+  .range-interval button {
+    background: var(--bg-secondary);
+    border: 1px solid var(--border);
+    color: var(--text-primary);
+    padding: 8px 12px;
+    border-radius: var(--radius);
+    font: inherit;
+    cursor: pointer;
+  }
+  .range-interval button:hover, .range-interval input:focus {
+    border-color: var(--accent);
+    outline: none;
+  }
+
+  .range-interval {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin: -12px 0 12px;
+    color: var(--text-secondary);
+    font-size: 13px;
+  }
+  .range-interval label { color: var(--text-secondary); }
+  .range-status-row {
+    margin-bottom: 18px;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+  .range-error {
+    margin: -8px 0 16px;
+    color: #f87171;
+    font-size: 13px;
+  }
+  .range-error[hidden] { display: none; }
+  .custom-range input[aria-invalid="true"],
+  .range-interval input[aria-invalid="true"] { border-color: #f87171; }
 
   /* Loading */
   .loading {
@@ -964,11 +1010,23 @@
       <button class="pill" data-days="30" aria-pressed="false">30d</button>
       <button class="pill" data-days="90" aria-pressed="false">90d</button>
       <button class="pill" data-days="0" aria-pressed="false">All</button>
+      <button class="pill" data-preset="week" aria-pressed="false">This week</button>
       <span class="custom-range">
         <input id="custom-days" name="custom-days" type="number" min="1" max="3650" inputmode="numeric" autocomplete="off" placeholder="e.g. 45…" aria-label="Custom number of days">
         <button id="apply-custom-days" type="button">Apply</button>
       </span>
     </div>
+    <div class="range-interval">
+      <label for="interval-from">From</label>
+      <input id="interval-from" name="interval-from" type="date" aria-describedby="range-error">
+      <label for="interval-to">To</label>
+      <input id="interval-to" name="interval-to" type="date" aria-describedby="range-error">
+      <button id="apply-interval" type="button">Apply range</button>
+    </div>
+    <div class="range-status-row">
+      <span id="range-status" role="status" aria-live="polite">Showing last 7 days</span>
+    </div>
+    <div class="range-error" id="range-error" role="alert" aria-live="assertive" hidden></div>
 
     <section class="usage-summary" aria-labelledby="usage-summary-heading">
       <div class="usage-summary-eyebrow" id="usage-summary-heading">Usage Summary</div>
@@ -1128,6 +1186,7 @@ let currentCostCoverage = null;
 let currentAppVersion = null;
 const FORMATTER = new Intl.NumberFormat('en-US');
 const DATE_FORMATTER = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' });
+const RANGE_DATE_FORMATTER = new Intl.DateTimeFormat('en-US', { year: 'numeric', month: 'short', day: 'numeric' });
 function fmtNum(n) { return FORMATTER.format(n); }
 
 function fmtTokens(n) {
@@ -1208,10 +1267,6 @@ function fmtPercent(value) {
   if (!Number.isFinite(value)) return '0%';
   if (value > 0 && value < 1) return '<1%';
   return `${Math.round(value)}%`;
-}
-
-function fmtPeriod(days = currentDays) {
-  return Number(days) === 0 ? 'All-time' : `${days}d`;
 }
 
 function fmtDateLabel(dateString) {
@@ -1580,7 +1635,8 @@ function renderToolSources(sources = []) {
     const tooltip = document.createElement('span');
     tooltip.className = 'meta-tooltip';
     tooltip.setAttribute('role', 'tooltip');
-    tooltip.textContent = `${sourceType} · Source: ${sourcePath}`;
+    const sourceNote = source.metrics_note ? ` · ${source.metrics_note}` : '';
+    tooltip.textContent = `${sourceType} · Source: ${sourcePath}${sourceNote}`;
     detail.append(detailButton, tooltip);
     meta.append(summary, detail);
 
@@ -1635,10 +1691,19 @@ function setStatLoading(on) {
 
 // ── Range tabs ──────────────────────────────────────────────────────────────
 let currentDays = 7;
+let currentRangeMode = 'days';
+let currentFromDate = null;
+let currentToDate = null;
 const pageSearch = new URLSearchParams(window.location.search);
 
 function rangeParam() {
   return currentDays === 0 ? 'all' : String(currentDays);
+}
+
+function rangeQuery() {
+  if (currentRangeMode === 'all') return 'days=all';
+  if (currentRangeMode === 'days') return `days=${rangeParam()}`;
+  return `from=${encodeURIComponent(currentFromDate)}&to=${encodeURIComponent(currentToDate)}`;
 }
 
 function simulateQuerySuffix() {
@@ -1655,37 +1720,202 @@ function setRangeButtonState(activeButton = null) {
   });
 }
 
-document.querySelectorAll('#range-tabs .pill').forEach(btn => {
-  btn.addEventListener('click', () => {
-    setRangeButtonState(btn);
-    currentDays = parseInt(btn.dataset.days);
-    document.getElementById('custom-days').value = '';
-    setStatLoading(true);
-    document.getElementById('chart-note').textContent = 'Loading…';
-    clearNode(document.getElementById('model-table-body'));
-    renderChart({ dates: [], models: [], data: {}, top_n: currentTopN, other_count: 0 });
-    renderLegend([]);
-    loadAll().finally(() => setStatLoading(false));
-  });
-});
+function localDateKey(date) {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
 
-document.getElementById('apply-custom-days').addEventListener('click', () => {
-  const input = document.getElementById('custom-days');
-  const days = Math.max(1, Math.min(3650, parseInt(input.value || '31')));
-  currentDays = days;
-  input.value = days;
-  setRangeButtonState(null);
+function parseLocalDate(value) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value || '').trim());
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const date = new Date(year, month - 1, day);
+  if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) {
+    return null;
+  }
+  return date;
+}
+
+function addDays(date, delta) {
+  const next = new Date(date);
+  next.setDate(next.getDate() + delta);
+  return next;
+}
+
+function fmtRangeDate(date) {
+  return RANGE_DATE_FORMATTER.format(date);
+}
+
+function fmtRange(start, end) {
+  return `${fmtRangeDate(start)} – ${fmtRangeDate(end)}`;
+}
+
+function selectedRangeDates() {
+  if (currentRangeMode === 'interval' || currentRangeMode === 'week') {
+    return [parseLocalDate(currentFromDate), parseLocalDate(currentToDate)];
+  }
+  if (currentRangeMode === 'all') return null;
+  const end = new Date();
+  end.setHours(0, 0, 0, 0);
+  return [addDays(end, -(currentDays - 1)), end];
+}
+
+function updateRangeStatus() {
+  const status = document.getElementById('range-status');
+  if (!status) return;
+  if (currentRangeMode === 'all') {
+    status.textContent = 'Showing all time';
+    return;
+  }
+  const range = selectedRangeDates();
+  if (!range || !range[0] || !range[1]) return;
+  const [start, end] = range;
+  if (currentRangeMode === 'week') {
+    status.textContent = `Showing this week · ${fmtRange(start, end)}`;
+  } else if (currentRangeMode === 'interval') {
+    status.textContent = `Showing ${fmtRange(start, end)}`;
+  } else {
+    status.textContent = `Showing last ${currentDays} days · through ${fmtRangeDate(end)}`;
+  }
+}
+
+function setRangeError(message, invalidInputs = []) {
+  const error = document.getElementById('range-error');
+  if (!error) return;
+  error.textContent = message || '';
+  error.hidden = !message;
+  document.querySelectorAll('#custom-days, #interval-from, #interval-to').forEach(input => {
+    input.setAttribute('aria-invalid', 'false');
+  });
+  invalidInputs.forEach(input => input?.setAttribute('aria-invalid', 'true'));
+  if (message && invalidInputs[0]) invalidInputs[0].focus();
+}
+
+function fmtPeriod() {
+  if (currentRangeMode === 'all') return 'All-time';
+  if (currentRangeMode === 'days') return `${currentDays}d`;
+  const range = selectedRangeDates();
+  if (!range || !range[0] || !range[1]) return `${currentDays}d`;
+  return fmtRange(range[0], range[1]);
+}
+
+function clearRangeInputs() {
+  document.getElementById('custom-days').value = '';
+  document.getElementById('interval-from').value = '';
+  document.getElementById('interval-to').value = '';
+}
+
+let rangeRefreshId = 0;
+function beginRangeRefresh() {
+  rangeRefreshId += 1;
+  return rangeRefreshId;
+}
+function isCurrentRangeRefresh(refreshId) {
+  return refreshId === rangeRefreshId;
+}
+function loadRange() {
+  const refreshId = beginRangeRefresh();
+  const query = rangeQuery();
   setStatLoading(true);
   document.getElementById('chart-note').textContent = 'Loading…';
   clearNode(document.getElementById('model-table-body'));
   renderChart({ dates: [], models: [], data: {}, top_n: currentTopN, other_count: 0 });
   renderLegend([]);
-  loadAll().finally(() => setStatLoading(false));
+  updateRangeStatus();
+  loadAll(refreshId, query).finally(() => {
+    if (isCurrentRangeRefresh(refreshId)) setStatLoading(false);
+  });
+}
+
+function applyDaysRange(days, button) {
+  currentDays = days;
+  currentRangeMode = days === 0 ? 'all' : 'days';
+  currentFromDate = null;
+  currentToDate = null;
+  setRangeButtonState(button);
+  clearRangeInputs();
+  setRangeError('');
+  loadRange();
+}
+
+function applyWeekRange(button) {
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const mondayOffset = (today.getDay() + 6) % 7;
+  const start = addDays(today, -mondayOffset);
+  currentRangeMode = 'week';
+  currentFromDate = localDateKey(start);
+  currentToDate = localDateKey(today);
+  document.getElementById('interval-from').value = currentFromDate;
+  document.getElementById('interval-to').value = currentToDate;
+  document.getElementById('custom-days').value = '';
+  setRangeButtonState(button);
+  setRangeError('');
+  loadRange();
+}
+
+function applyCustomInterval() {
+  const fromInput = document.getElementById('interval-from');
+  const toInput = document.getElementById('interval-to');
+  const from = parseLocalDate(fromInput.value);
+  const to = parseLocalDate(toInput.value);
+  if (!from || !to) {
+    setRangeError('Enter both a valid start and end date.', [!from ? fromInput : toInput]);
+    return;
+  }
+  if (from > to) {
+    setRangeError('Start date must be on or before end date.', [fromInput]);
+    return;
+  }
+  currentRangeMode = 'interval';
+  currentFromDate = fromInput.value.trim();
+  currentToDate = toInput.value.trim();
+  document.getElementById('custom-days').value = '';
+  setRangeButtonState(null);
+  setRangeError('');
+  loadRange();
+}
+
+document.querySelectorAll('#range-tabs .pill').forEach(btn => {
+  btn.addEventListener('click', () => {
+    if (btn.dataset.preset === 'week') {
+      applyWeekRange(btn);
+      return;
+    }
+    const days = parseInt(btn.dataset.days, 10);
+    if (!Number.isInteger(days)) return;
+    applyDaysRange(days, btn);
+  });
+});
+
+document.getElementById('apply-custom-days').addEventListener('click', () => {
+  const input = document.getElementById('custom-days');
+  const days = Number(input.value.trim());
+  if (!Number.isInteger(days) || days < 1 || days > 3650) {
+    setRangeError('Enter a whole number of days between 1 and 3650.', [input]);
+    return;
+  }
+  input.value = days;
+  applyDaysRange(days, null);
+  input.value = days;
 });
 
 document.getElementById('custom-days').addEventListener('keydown', (event) => {
   if (event.key === 'Enter') document.getElementById('apply-custom-days').click();
 });
+
+document.getElementById('apply-interval').addEventListener('click', applyCustomInterval);
+document.querySelectorAll('#interval-from, #interval-to').forEach(input => {
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') applyCustomInterval();
+  });
+  input.addEventListener('input', () => setRangeError(''));
+});
+document.getElementById('custom-days').addEventListener('input', () => setRangeError(''));
 
 document.getElementById('top-n-select').addEventListener('change', (event) => {
   currentTopN = parseInt(event.target.value || '8');
@@ -1693,7 +1923,7 @@ document.getElementById('top-n-select').addEventListener('change', (event) => {
   document.getElementById('chart-note').textContent = 'Loading…';
   renderChart({ dates: [], models: [], data: {}, top_n: currentTopN, other_count: 0 });
   renderLegend([]);
-  loadDaily(currentDays);
+  loadDaily();
 });
 
 document.getElementById('clear-chart-filter').addEventListener('click', () => {
@@ -1703,14 +1933,20 @@ document.getElementById('clear-chart-filter').addEventListener('click', () => {
 document.getElementById('app-update-button').addEventListener('click', updateApp);
 
 // ── Load everything ─────────────────────────────────────────────────────────
-async function loadAll() {
-  await Promise.all([loadOverview(currentDays), loadModels(currentDays), loadDaily(currentDays), loadHistory()]);
+async function loadAll(refreshId = rangeRefreshId, query = rangeQuery()) {
+  await Promise.all([
+    loadOverview(refreshId, query),
+    loadModels(refreshId, query),
+    loadDaily(refreshId, query),
+    loadHistory(refreshId, query),
+  ]);
 }
 
-async function loadOverview(days) {
+async function loadOverview(refreshId = rangeRefreshId, query = rangeQuery()) {
   try {
-    const r = await fetch(`/api/overview?days=${rangeParam()}${simulateQuerySuffix()}`);
+    const r = await fetch(`/api/overview?${query}${simulateQuerySuffix()}`);
     const d = await r.json();
+    if (!isCurrentRangeRefresh(refreshId)) return;
     currentOverview = d;
 
     const sessionTokens = Number(d.session_tokens ?? ((d.non_cache_input || 0) + (d.total_output || 0)));
@@ -1757,10 +1993,11 @@ async function loadOverview(days) {
   }
 }
 
-async function loadModels(days) {
+async function loadModels(refreshId = rangeRefreshId, query = rangeQuery()) {
   try {
-    const r = await fetch(`/api/models?days=${rangeParam()}${simulateQuerySuffix()}`);
+    const r = await fetch(`/api/models?${query}${simulateQuerySuffix()}`);
     const models = await r.json();
+    if (!isCurrentRangeRefresh(refreshId)) return;
     currentModels = Array.isArray(models) ? models : [];
     updateCostCard(currentModels);
     renderModelTable(currentModels);
@@ -1912,12 +2149,13 @@ function renderModelTable(models = currentModels) {
   updateChartFilterUi();
 }
 
-async function loadDaily(days) {
+async function loadDaily(refreshId = rangeRefreshId, query = rangeQuery()) {
   try {
     const selectedModelParam = selectedChartModelId ? `&model_id=${encodeURIComponent(selectedChartModelId)}` : '';
     const selectedToolParam = selectedChartToolId ? `&tool_id=${encodeURIComponent(selectedChartToolId)}` : '';
-    const r = await fetch(`/api/daily?days=${rangeParam()}&top_n=${currentTopN}${selectedModelParam}${selectedToolParam}${simulateQuerySuffix()}`);
+    const r = await fetch(`/api/daily?${query}&top_n=${currentTopN}${selectedModelParam}${selectedToolParam}${simulateQuerySuffix()}`);
     const data = await r.json().catch(() => null);
+    if (!isCurrentRangeRefresh(refreshId)) return;
 
     if (!r.ok) {
       const fallback = {
@@ -1971,6 +2209,7 @@ async function loadDaily(days) {
       ? `Source focus: ${selectedChartToolLabel || selectedChartToolId} · click Clear filter to restore all sources`
       : `Daily volume includes cached input (top ${safeData.top_n} models by effective volume) · ${safeData.other_count || 0} long-tail models grouped as Other`;
   } catch(e) {
+    if (!isCurrentRangeRefresh(refreshId)) return;
     console.error('daily', e);
     renderChart({ dates: [], models: [], data: {}, top_n: currentTopN, other_count: 0 });
     renderLegend([]);
@@ -2065,7 +2304,7 @@ function setChartModelFilter(modelId, label) {
   selectedChartToolLabel = null;
   hiddenChartModels.clear();
   renderModelTable(currentModels);
-  loadDaily(currentDays);
+  loadDaily();
   updateChartFilterUi();
 }
 
@@ -2077,7 +2316,7 @@ function setChartToolFilter(toolId, label) {
   selectedChartModelLabel = null;
   hiddenChartModels.clear();
   renderModelTable(currentModels);
-  loadDaily(currentDays);
+  loadDaily();
   updateChartFilterUi();
 }
 
@@ -2088,7 +2327,7 @@ function clearChartModelFilter() {
   selectedChartToolLabel = null;
   hiddenChartModels.clear();
   renderModelTable(currentModels);
-  loadDaily(currentDays);
+  loadDaily();
   updateChartFilterUi();
 }
 
@@ -2266,10 +2505,11 @@ function renderLegend(models) {
   });
 }
 
-async function loadHistory() {
+async function loadHistory(refreshId = rangeRefreshId, query = rangeQuery()) {
   try {
-    const r = await fetch(`/api/usage-history?limit=30${simulateQuerySuffix()}`);
+    const r = await fetch(`/api/usage-history?${query}&limit=30${simulateQuerySuffix()}`);
     const sessions = await r.json();
+    if (!isCurrentRangeRefresh(refreshId)) return;
 
     const tbody = document.getElementById('history-table-body');
     if (!sessions.length) {
@@ -2322,6 +2562,7 @@ async function loadHistory() {
       tbody.appendChild(row);
     });
   } catch(e) {
+    if (!isCurrentRangeRefresh(refreshId)) return;
     console.error('history', e);
   }
 }
@@ -2361,6 +2602,7 @@ document.addEventListener('keydown', event => {
 
 // ── Init ────────────────────────────────────────────────────────────────────
 loadAppVersion();
+updateRangeStatus();
 loadAll();
 
 // Auto-refresh every 60s

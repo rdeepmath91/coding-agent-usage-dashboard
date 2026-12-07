@@ -15,7 +15,7 @@ EXTERNAL_SOURCE_SPECS = (
         "records_key": "codex_records",
         "models_key": "codex_models",
         "unavailable": "Codex CLI data is unavailable.",
-        "metrics_note": "Cache write unavailable in local Codex JSONL.",
+        "metrics_note": "Codex interval totals use timestamped rollout usage events inside the selected range; cache write unavailable.",
     },
     {
         "id": "hermes",
@@ -39,7 +39,12 @@ EXTERNAL_RECORD_KEYS = {spec["id"]: spec["records_key"] for spec in EXTERNAL_SOU
 UNAVAILABLE_DAILY_MESSAGES = {spec["id"]: spec["unavailable"] for spec in EXTERNAL_SOURCE_SPECS}
 
 
-def empty_daily_payload(top_n: int, selected_tool_id: str | None, error_message: str | None = None) -> dict:
+def empty_daily_payload(
+    top_n: int,
+    selected_tool_id: str | None,
+    error_message: str | None = None,
+    interval: dict | None = None,
+) -> dict:
     return {
         "dates": [],
         "models": [],
@@ -50,6 +55,7 @@ def empty_daily_payload(top_n: int, selected_tool_id: str | None, error_message:
         "selected_tool_id": selected_tool_id,
         "selected_tool_label": tool_source_label(selected_tool_id),
         "error": error_message,
+        "interval": interval,
     }
 
 
@@ -188,13 +194,16 @@ def build_overview_payload(snapshot: dict, days: int | None) -> dict:
 
 
 def build_models_payload(snapshot: dict) -> list[dict]:
-    models = list(snapshot["opencode"]["models"])
+    from .breakdown import enrich_model_row
+
+    models = [enrich_model_row(m) for m in snapshot["opencode"]["models"]]
     for spec in EXTERNAL_SOURCE_SPECS:
-        models.extend(snapshot[spec["models_key"]])
+        models.extend(enrich_model_row(m) for m in snapshot[spec["models_key"]])
     models.sort(key=lambda item: item.get("tokens_effective_total") or 0, reverse=True)
     for rank, model in enumerate(models, start=1):
         model["rank"] = rank
         model["color"] = chart_color(rank - 1, model.get("model_id", ""), model.get("provider", ""))
+        model.pop("session_ids", None)
     return models
 
 
@@ -216,7 +225,26 @@ def external_history_records(snapshot: dict) -> list[dict]:
     records = []
     for spec in EXTERNAL_SOURCE_SPECS:
         records.extend(snapshot[spec["records_key"]])
-    return records
+    return _merge_history_records(records)
+
+
+def _merge_history_records(records: list[dict]) -> list[dict]:
+    """Collapse per-day external records back to one row per source session."""
+    grouped: dict[tuple[str, str], list[dict]] = {}
+    for record in records:
+        key = (record["tool_id"], record["id"])
+        grouped.setdefault(key, []).append(record)
+
+    merged_records = []
+    for group in grouped.values():
+        latest = max(group, key=lambda item: item.get("timestamp") or 0)
+        merged = dict(latest)
+        for key in ("tokens_input", "tokens_output", "tokens_total", "cache_read", "cache_write"):
+            values = [item.get(key) for item in group if item.get(key) is not None]
+            merged[key] = sum(values) if values else None
+        merged["messages"] = sum(item.get("messages") or 0 for item in group)
+        merged_records.append(merged)
+    return merged_records
 
 
 def history_row_from_record(record: dict) -> dict:

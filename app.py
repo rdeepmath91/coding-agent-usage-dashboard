@@ -15,6 +15,8 @@ from dashboard.config import (
     tool_source_label,
 )
 from dashboard.daily import build_daily_from_model_records
+from dashboard.breakdown import build_harness_model_breakdown, build_snapshot_harness_model_breakdown, enrich_model_row
+from dashboard.intervals import IntervalError, parse_days_value, parse_interval
 from dashboard.pricing import QUALITATIVE_COLORS, chart_color
 from dashboard.simulation import build_simulated_dataset
 from dashboard.snapshot import load_dashboard_snapshot
@@ -139,16 +141,7 @@ def has_update_header() -> bool:
 
 def parse_days(default: int | None = 30) -> int | None:
     """Parse a days=N query param. 0/all means all time."""
-    raw = request.args.get("days")
-    if raw is None:
-        return default
-    if str(raw).lower() in {"all", "0", ""}:
-        return None
-    try:
-        days = int(raw)
-    except ValueError:
-        return default
-    return None if days <= 0 else min(days, 3650)
+    return parse_days_value(request.args.get("days"), default)
 
 def since_clause(days: int | None) -> tuple[str, tuple]:
     if days is None:
@@ -163,8 +156,22 @@ def parse_top_n(default: int = 8) -> int:
     raw = request.args.get("top_n", default, type=int)
     return max(3, min(raw or default, len(QUALITATIVE_COLORS)))
 
-def empty_daily_response(top_n: int, selected_tool_id: str | None, error_message: str | None = None):
-    return jsonify(empty_daily_payload(top_n, selected_tool_id, error_message))
+
+def requested_interval(default_days: int | None):
+    return parse_interval(request.args, default_days=default_days)
+
+
+def interval_error_response(error: IntervalError):
+    return jsonify({"error": str(error), "interval": None}), 400
+
+
+def empty_daily_response(
+    top_n: int,
+    selected_tool_id: str | None,
+    error_message: str | None = None,
+    interval: dict | None = None,
+):
+    return jsonify(empty_daily_payload(top_n, selected_tool_id, error_message, interval))
 
 def simulate_enabled() -> bool:
     raw = request.args.get("simulate") or request.args.get("demo") or os.environ.get("DASHBOARD_SIMULATE")
@@ -185,31 +192,87 @@ def profile_endpoint(name: str, start: float) -> None:
 def api_overview():
     """Aggregate totals for a selected range; days=0/all means all time."""
     started = time.perf_counter()
-    days = parse_days(default=None)
+    try:
+        interval = requested_interval(default_days=None)
+    except IntervalError as exc:
+        return interval_error_response(exc)
+    interval_metadata = interval.metadata()
     if simulate_enabled():
-        return jsonify(build_simulated_dataset(days)["overview"])
-    snapshot = load_dashboard_snapshot(days)
+        sim_start = interval.start_date if interval.explicit else None
+        sim_end = interval.end_date if interval.explicit else None
+        overview = build_simulated_dataset(
+            interval.days,
+            start_date=sim_start,
+            end_date=sim_end,
+        )["overview"]
+        overview["interval"] = interval_metadata
+        return jsonify(overview)
+    snapshot = load_dashboard_snapshot(interval.days, interval.start_ms, interval.end_ms)
     profile_endpoint("api_overview", started)
-    return jsonify(build_overview_payload(snapshot, days))
+    payload = build_overview_payload(snapshot, interval.days)
+    payload["interval"] = interval_metadata
+    return jsonify(payload)
 
 
 @app.route("/api/models")
 def api_models():
     """Session and token totals per model, attributed per assistant message."""
     started = time.perf_counter()
-    days = parse_days(default=30)
+    try:
+        interval = requested_interval(default_days=30)
+    except IntervalError as exc:
+        return interval_error_response(exc)
     if simulate_enabled():
-        return jsonify(build_simulated_dataset(days)["models"])
-    snapshot = load_dashboard_snapshot(days)
+        sim_start = interval.start_date if interval.explicit else None
+        sim_end = interval.end_date if interval.explicit else None
+        simulated = build_simulated_dataset(
+            interval.days,
+            start_date=sim_start,
+            end_date=sim_end,
+        )
+        models = [enrich_model_row(model) for model in simulated["models"]]
+        for model in models:
+            model.pop("session_ids", None)
+        return jsonify(models)
+    snapshot = load_dashboard_snapshot(interval.days, interval.start_ms, interval.end_ms)
     profile_endpoint("api_models", started)
     return jsonify(build_models_payload(snapshot))
+
+
+@app.route("/api/breakdown")
+def api_breakdown():
+    """Per-harness, per-model token breakdown for the selected interval."""
+    started = time.perf_counter()
+    try:
+        interval = requested_interval(default_days=30)
+    except IntervalError as exc:
+        return interval_error_response(exc)
+    if simulate_enabled():
+        sim_start = interval.start_date if interval.explicit else None
+        sim_end = interval.end_date if interval.explicit else None
+        simulated = build_simulated_dataset(
+            interval.days,
+            start_date=sim_start,
+            end_date=sim_end,
+        )
+        payload = build_harness_model_breakdown(simulated["models"], interval.days)
+    else:
+        snapshot = load_dashboard_snapshot(interval.days, interval.start_ms, interval.end_ms)
+        payload = build_snapshot_harness_model_breakdown(snapshot, interval.days)
+    payload["interval"] = interval.metadata()
+    profile_endpoint("api_breakdown", started)
+    return jsonify(payload)
 
 
 @app.route("/api/daily")
 def api_daily():
     """Daily token breakdown by model, attributed per assistant message."""
     started = time.perf_counter()
-    days = parse_days(default=31)
+    try:
+        interval = requested_interval(default_days=31)
+    except IntervalError as exc:
+        return interval_error_response(exc)
+    interval_metadata = interval.metadata()
     top_n = parse_top_n(default=8)
     selected_model_id = request.args.get("model_id") or None
     selected_tool_id = request.args.get("tool_id") or None
@@ -220,6 +283,7 @@ def api_daily():
                 top_n,
                 selected_tool_id,
                 error_message=f"{source_label} is planned and not connected yet.",
+                interval=interval_metadata,
             )
         return (
             jsonify({
@@ -232,11 +296,18 @@ def api_daily():
                 "selected_model_id": None,
                 "selected_tool_id": None,
                 "selected_tool_label": None,
+                "interval": interval_metadata,
             }),
             400,
         )
     if simulate_enabled():
-        simulated = build_simulated_dataset(days)
+        sim_start = interval.start_date if interval.explicit else None
+        sim_end = interval.end_date if interval.explicit else None
+        simulated = build_simulated_dataset(
+            interval.days,
+            start_date=sim_start,
+            end_date=sim_end,
+        )
         daily_data = simulated["daily"]
         dates = simulated["dates"]
         simulated_models = [
@@ -350,29 +421,52 @@ def api_daily():
             "selected_model_id": selected_model_id if selected_model_id in active_models else None,
             "selected_tool_id": selected_tool_id,
             "selected_tool_label": tool_source_label(selected_tool_id),
+            "interval": interval_metadata,
         })
-    snapshot = load_dashboard_snapshot(days)
+    snapshot = load_dashboard_snapshot(interval.days, interval.start_ms, interval.end_ms)
     records, error_message = daily_records_for_tool(snapshot, selected_tool_id)
     if error_message:
-        return empty_daily_response(top_n, selected_tool_id, error_message=error_message)
+        return empty_daily_response(
+            top_n,
+            selected_tool_id,
+            error_message=error_message,
+            interval=interval_metadata,
+        )
     profile_endpoint("api_daily", started)
-    return jsonify(build_daily_from_model_records(records, top_n, selected_model_id, selected_tool_id))
+    payload = build_daily_from_model_records(records, top_n, selected_model_id, selected_tool_id)
+    payload["interval"] = interval_metadata
+    return jsonify(payload)
 
 
+@app.route("/api/history")
 @app.route("/api/usage-history")
 def api_usage_history():
     """Recent sessions feed."""
     started = time.perf_counter()
     limit = request.args.get("limit", "50", type=int)
     offset = request.args.get("offset", "0", type=int)
+    try:
+        interval = requested_interval(default_days=None)
+    except IntervalError as exc:
+        return interval_error_response(exc)
 
     if simulate_enabled():
-        history = build_simulated_dataset(31)["history"]
+        sim_start = interval.start_date if interval.explicit else None
+        sim_end = interval.end_date if interval.explicit else None
+        history = build_simulated_dataset(
+            interval.days,
+            start_date=sim_start,
+            end_date=sim_end,
+        )["history"]
         start = int(offset or 0)
         count = int(limit or 50)
         return jsonify(history[start: start + count])
-    history_snapshot = load_dashboard_snapshot(None)
-    recent_snapshot = load_dashboard_snapshot(30)
+    if interval.kind == "all" and not interval.explicit:
+        history_snapshot = load_dashboard_snapshot(None)
+        recent_snapshot = load_dashboard_snapshot(30)
+    else:
+        history_snapshot = load_dashboard_snapshot(interval.days, interval.start_ms, interval.end_ms)
+        recent_snapshot = history_snapshot
     start = int(offset or 0)
     count = int(limit or 50)
     profile_endpoint("api_usage_history", started)
