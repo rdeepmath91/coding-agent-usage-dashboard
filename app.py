@@ -684,8 +684,18 @@ def favicon():
 # ── Main ────────────────────────────────────────────────────────────────────
 
 
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 8321))
-    print(f"◆ Coding Agent Usage Dashboard → http://localhost:{port}")
+def main(env: dict | None = None) -> None:
+    host, port, debug = dashboard_config.server_settings(env)
+    display_host = "localhost" if host in dashboard_config.LOOPBACK_HOSTS else host
+    print(f"◆ Coding Agent Usage Dashboard → http://{display_host}:{port}")
     print(f"◆ Database: {dashboard_config.DB_PATH}")
-    app.run(host="0.0.0.0", port=port, debug=True)
+    if host not in dashboard_config.LOOPBACK_HOSTS:
+        print(
+            f"◆ Warning: bound to {host}, so local usage metadata is reachable "
+            "beyond this machine. Only do this on a trusted network."
+        )
+    app.run(host=host, port=port, debug=debug)
+
+
+if __name__ == "__main__":
+    main()

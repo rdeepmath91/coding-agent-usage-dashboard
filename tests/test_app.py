@@ -294,6 +294,38 @@ class DashboardApiTests(unittest.TestCase):
             str(Path.home() / "cursor/custom.vscdb"),
         )
 
+    def test_server_settings_default_to_loopback_without_debug(self):
+        self.assertEqual(dashboard_config.server_settings({}), ("127.0.0.1", 8321, False))
+        self.assertEqual(
+            dashboard_config.server_settings({"PORT": "9000"}),
+            ("127.0.0.1", 9000, False),
+        )
+        self.assertEqual(
+            dashboard_config.server_settings({"DASHBOARD_DEBUG": "off"}),
+            ("127.0.0.1", 8321, False),
+        )
+
+    def test_server_settings_require_explicit_opt_in_for_broader_exposure(self):
+        self.assertEqual(
+            dashboard_config.server_settings(
+                {"DASHBOARD_HOST": "0.0.0.0", "PORT": "9000", "DASHBOARD_DEBUG": "1"}
+            ),
+            ("0.0.0.0", 9000, True),
+        )
+        self.assertEqual(
+            dashboard_config.server_settings({"DASHBOARD_HOST": "", "DASHBOARD_DEBUG": "true"}),
+            ("127.0.0.1", 8321, True),
+        )
+
+    def test_main_binds_safe_defaults_and_honors_opt_in(self):
+        with mock.patch.object(dashboard_app.app, "run") as run, mock.patch("builtins.print"):
+            dashboard_app.main({})
+        run.assert_called_once_with(host="127.0.0.1", port=8321, debug=False)
+
+        with mock.patch.object(dashboard_app.app, "run") as run, mock.patch("builtins.print"):
+            dashboard_app.main({"DASHBOARD_HOST": "0.0.0.0", "PORT": "9000", "DASHBOARD_DEBUG": "yes"})
+        run.assert_called_once_with(host="0.0.0.0", port=9000, debug=True)
+
     def test_codex_tool_source_filter_returns_empty_result_when_data_missing(self):
         response = self.client.get('/api/daily?days=30&tool_id=codex')
         self.assertEqual(response.status_code, 200)

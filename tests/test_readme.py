@@ -22,6 +22,13 @@ class ReadmeTests(unittest.TestCase):
         self.assertIn('uv run python app.py', content)
         self.assertIn('http://localhost:8321', content)
 
+    def test_readme_documents_safe_default_bind_and_debug(self):
+        content = README.read_text()
+        self.assertIn('127.0.0.1:8321', content)
+        self.assertIn('debug mode off by default', content)
+        self.assertIn('DASHBOARD_HOST', content)
+        self.assertIn('DASHBOARD_DEBUG', content)
+
     def test_repo_includes_uv_project_files_for_reproducible_setup(self):
         self.assertTrue(PYPROJECT.exists(), 'pyproject.toml should be committed')
         self.assertTrue(UV_LOCK.exists(), 'uv.lock should be committed')
