@@ -77,6 +77,7 @@ def build_simulated_dataset(
     }
     history = []
     session_counter = 0
+    model_session_ids: dict[str, set[str]] = {}
 
     for index, dt in enumerate(date_keys):
         daily[dt] = {}
@@ -108,6 +109,10 @@ def build_simulated_dataset(
             messages = max(sessions, int(sessions * (1.6 + rng.random() * 1.7))) if total_tokens else 0
 
             chart_model_id = f'{spec["provider"]}/{spec["model_id"]}'
+            model_session_ids.setdefault(chart_model_id, set()).update(
+                f"sim-session:{spec['tool_id']}:{dt}:{chart_model_id}:{session_index}"
+                for session_index in range(sessions)
+            )
             daily[dt][chart_model_id] = {
                 "sessions": sessions,
                 "messages": messages,
@@ -179,6 +184,7 @@ def build_simulated_dataset(
             "chart_model_id": chart_model_id,
             "rank": rank + 1,
             "sessions": aggregate["sessions"],
+            "session_ids": sorted(model_session_ids.get(chart_model_id, set())),
             "messages": aggregate["messages"],
             "tokens_input": aggregate["tokens_input"],
             "tokens_output": aggregate["tokens_output"],

@@ -671,6 +671,17 @@ class DashboardApiTests(unittest.TestCase):
         self.assertEqual(payload['interval']['start'], '2026-11-01')
         self.assertEqual(payload['interval']['end'], '2026-11-03')
 
+    def test_simulated_breakdown_session_totals_match_overview(self):
+        day = (datetime.date.today() - datetime.timedelta(days=2)).isoformat()
+        query = f"simulate=1&from={day}&to={day}"
+        overview = self.client.get(f"/api/overview?{query}").get_json()
+        breakdown = self.client.get(f"/api/breakdown?{query}").get_json()
+        models = self.client.get(f"/api/models?{query}").get_json()
+
+        self.assertEqual(breakdown["totals"]["sessions"], overview["total_sessions"])
+        self.assertEqual(sum(harness["sessions"] for harness in breakdown["harnesses"]), overview["total_sessions"])
+        self.assertTrue(all("session_ids" not in model for model in models))
+
     def test_dashboard_snapshot_cache_includes_wal_signatures(self):
         wal_path = Path(f'{self.db_path}-wal')
         shm_path = Path(f'{self.db_path}-shm')
@@ -1165,10 +1176,10 @@ class DashboardApiTests(unittest.TestCase):
         self._write_codex_fixture(
             thread_id="codex-equal-deltas",
             events=[
-                {"timestamp_ms": now_ms - 2 * 86400000, "kind": "token_usage_record",
+                {"timestamp_ms": now_ms - 2 * 86400000, "kind": "token_usage_record", "response_id": "r1",
                  "total": {"input_tokens": 100, "output_tokens": 10},
                  "delta": {"input_tokens": 100, "output_tokens": 10}},
-                {"timestamp_ms": now_ms - 86400000, "kind": "token_usage_record",
+                {"timestamp_ms": now_ms - 86400000, "kind": "token_usage_record", "response_id": "r2",
                  "total": {"input_tokens": 100, "output_tokens": 10},
                  "delta": {"input_tokens": 100, "output_tokens": 10}},
             ],
@@ -1176,6 +1187,37 @@ class DashboardApiTests(unittest.TestCase):
         records = dashboard_sources.codex_records(days=None)
         self.assertEqual(len(records), 2)
         self.assertEqual([row["tokens_total"] for row in records], [110, 110])
+
+    def test_codex_does_not_recount_unchanged_snapshot_inside_interval(self):
+        now_ms = int(time.time() * 1000)
+        start_ms = now_ms - 86400000
+        self._write_codex_fixture(
+            thread_id="codex-repeated-snapshot-range",
+            events=[
+                {"timestamp_ms": start_ms - 1000, "kind": "event_msg",
+                 "total": {"input_tokens": 100, "output_tokens": 10},
+                 "delta": {"input_tokens": 100, "output_tokens": 10}},
+                {"timestamp_ms": now_ms - 1000, "kind": "event_msg",
+                 "total": {"input_tokens": 100, "output_tokens": 10},
+                 "delta": {"input_tokens": 100, "output_tokens": 10}},
+            ],
+        )
+        self.assertEqual(dashboard_sources.codex_records(start_ms=start_ms, end_ms=now_ms), [])
+
+    def test_codex_keeps_valid_usage_when_optional_info_is_null(self):
+        now_ms = int(time.time() * 1000)
+        self._write_codex_fixture(thread_id="codex-null-info", events=[])
+        self.codex_rollout_path.write_text(
+            self.codex_rollout_path.read_text(encoding="utf-8") + json.dumps({
+                "timestamp": self._codex_timestamp(now_ms - 60000),
+                "type": "token_usage_record",
+                "payload": {"info": None, "usage": {"input_tokens": 44, "output_tokens": 9}},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        records = dashboard_sources.codex_records(days=30)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["tokens_total"], 53)
 
     def test_codex_metadata_only_parser_skips_conversation_records(self):
         now_ms = int(time.time() * 1000)

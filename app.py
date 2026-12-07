@@ -230,7 +230,10 @@ def api_models():
             start_date=sim_start,
             end_date=sim_end,
         )
-        return jsonify([enrich_model_row(model) for model in simulated["models"]])
+        models = [enrich_model_row(model) for model in simulated["models"]]
+        for model in models:
+            model.pop("session_ids", None)
+        return jsonify(models)
     snapshot = load_dashboard_snapshot(interval.days, interval.start_ms, interval.end_ms)
     profile_endpoint("api_models", started)
     return jsonify(build_models_payload(snapshot))

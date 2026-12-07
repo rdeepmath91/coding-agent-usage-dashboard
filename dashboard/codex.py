@@ -285,7 +285,10 @@ def _decode_selected_object(text: str, pos: int, fields: dict) -> tuple[dict, in
         elif selector is None:
             result[key], pos = decoder.raw_decode(text, pos)
         else:
-            result[key], pos = _decode_selected_object(text, pos, selector)
+            if text[pos] == "{":
+                result[key], pos = _decode_selected_object(text, pos, selector)
+            else:
+                result[key], pos = decoder.raw_decode(text, pos)
 
 
 def _iter_codex_usage_events(path: str | None) -> list[dict]:
@@ -367,7 +370,10 @@ def _collect_deltas(events: list[dict], *, include_unanchored_total: bool = True
                 if computed and _has_any_token_value(computed) and not _is_zero_delta(computed):
                     delta = computed
                 elif reported_delta and _has_any_token_value(reported_delta) and _is_zero_delta(computed):
-                    delta = reported_delta
+                    # An unchanged cumulative total is not proof of new usage;
+                    # only a stable response ID can distinguish a new event.
+                    if event.get("response_id"):
+                        delta = reported_delta
                 else:
                     delta = computed
             prev_total = total
