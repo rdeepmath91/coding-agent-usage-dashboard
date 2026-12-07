@@ -1131,6 +1131,30 @@ class DashboardApiTests(unittest.TestCase):
         self.assertEqual(record['tokens_input'], 1100)
         self.assertEqual(record['tokens_output'], 225)
 
+    def test_codex_response_identity_deduplicates_raw_records_across_interval(self):
+        now_ms = int(time.time() * 1000)
+        start_ms = now_ms - 86400000
+        self._write_codex_fixture(thread_id="codex-response-identity")
+        cases = [(kind, location) for kind in ("token_usage_record", "token_count", "task_complete", "other")
+                 for location in ("top-level", "payload")]
+        for kind, identity_location in cases:
+            with self.subTest(kind=kind, identity_location=identity_location):
+                lines = []
+                for timestamp_ms in (start_ms - 10000, start_ms + 10000):
+                    event = {
+                        "timestamp": self._codex_timestamp(timestamp_ms),
+                        "type": kind,
+                        "payload": {"last_token_usage": {"input_tokens": 100, "output_tokens": 10}},
+                    }
+                    target = event if identity_location == "top-level" else event["payload"]
+                    target["response_id"] = "same-response"
+                    lines.append(json.dumps(event))
+                self.codex_rollout_path.write_text("\n".join(lines) + "\n")
+
+                all_time = dashboard_sources.codex_records(days=None)
+                self.assertEqual(sum(row["tokens_total"] for row in all_time), 110)
+                self.assertEqual(dashboard_sources.codex_records(start_ms=start_ms, end_ms=now_ms), [])
+
     def test_codex_reported_delta_wins_when_cumulative_baseline_is_missing(self):
         now_ms = int(time.time() * 1000)
         self._write_codex_fixture(

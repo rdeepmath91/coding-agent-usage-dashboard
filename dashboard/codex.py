@@ -74,6 +74,7 @@ def _extract_usage(obj: dict, payload: dict) -> tuple[dict | None, dict | None, 
     if not isinstance(payload, dict):
         payload = {}
     ptype = payload.get("type") or obj.get("type") or ""
+    response_id = payload.get("response_id") or obj.get("response_id")
 
     # token_usage_record: fixture writes top-level type token_usage_record with payload fields
     if ptype == "token_usage_record" or obj.get("type") == "token_usage_record":
@@ -83,7 +84,7 @@ def _extract_usage(obj: dict, payload: dict) -> tuple[dict | None, dict | None, 
             total = None
         if not isinstance(delta, dict):
             delta = None
-        return total, delta, payload.get("response_id") or obj.get("response_id"), "token_usage_record"
+        return total, delta, response_id, "token_usage_record"
 
     if ptype in {"token_count", "task_complete"}:
         info = payload.get("info")
@@ -95,7 +96,7 @@ def _extract_usage(obj: dict, payload: dict) -> tuple[dict | None, dict | None, 
             total = None
         if not isinstance(delta, dict):
             delta = None
-        return total, delta, payload.get("response_id"), ptype
+        return total, delta, response_id, ptype
 
     # generic fallback: look for known fields
     info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
@@ -104,7 +105,7 @@ def _extract_usage(obj: dict, payload: dict) -> tuple[dict | None, dict | None, 
     if isinstance(total, dict) or isinstance(delta, dict):
         return (total if isinstance(total, dict) else None,
                 delta if isinstance(delta, dict) else None,
-                payload.get("response_id"), ptype or "unknown")
+                response_id, ptype or "unknown")
     return None, None, None, ""
 
 
@@ -214,7 +215,7 @@ _PAYLOAD_FIELDS = {
     "last_token_usage": _USAGE_FIELDS,
     "info": _INFO_FIELDS,
 }
-_EVENT_FIELDS = {"timestamp": None, "type": None, "payload": _PAYLOAD_FIELDS}
+_EVENT_FIELDS = {"timestamp": None, "type": None, "response_id": None, "payload": _PAYLOAD_FIELDS}
 
 
 def _skip_json_value(text: str, pos: int) -> int:
