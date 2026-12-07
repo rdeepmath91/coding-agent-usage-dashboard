@@ -1,5 +1,6 @@
 import datetime
 import json
+import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -1760,8 +1761,8 @@ class DashboardApiTests(unittest.TestCase):
         self.assertIn("fetch(`/api/models?${query}", html)
         self.assertIn("fetch(`/api/daily?${query}", html)
         self.assertIn("fetch(`/api/usage-history?${query}", html)
-        self.assertIn('const refreshId = ++rangeRefreshId;', html)
-        self.assertIn('if (refreshId !== rangeRefreshId) return;', html)
+        self.assertIn('const refreshId = beginRangeRefresh();', html)
+        self.assertIn('if (!isCurrentRangeRefresh(refreshId)) return;', html)
         self.assertIn('function rangeQuery()', html)
         self.assertIn('from=${encodeURIComponent(currentFromDate)}&to=${encodeURIComponent(currentToDate)}', html)
         self.assertIn('id="interval-from"', html)
@@ -1773,10 +1774,10 @@ class DashboardApiTests(unittest.TestCase):
 
     def test_dashboard_range_refresh_captures_range_and_guards_late_responses(self):
         html = self.client.get('/').get_data(as_text=True)
-        self.assertIn('const refreshId = ++rangeRefreshId;', html)
+        self.assertIn('const refreshId = beginRangeRefresh();', html)
         self.assertIn('const query = rangeQuery();', html)
         self.assertIn('loadAll(refreshId, query)', html)
-        self.assertGreaterEqual(html.count('if (refreshId !== rangeRefreshId) return;'), 4)
+        self.assertGreaterEqual(html.count('if (!isCurrentRangeRefresh(refreshId)) return;'), 4)
         for endpoint in ('overview', 'models', 'daily', 'usage-history'):
             self.assertIn(f'fetch(`/api/{endpoint}?${{query}}', html)
         self.assertIn('function updateRangeStatus()', html)
@@ -1850,6 +1851,47 @@ class DashboardApiTests(unittest.TestCase):
         self.assertIn('data-update-status="update_available"', html)
         self.assertIn('background: var(--bg-secondary);', html)
         self.assertIn('font-size: 12px;', html)
+
+    def test_range_refresh_discards_old_response_that_finishes_last(self):
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('Node.js is required for the range-response ordering test')
+        html = self.client.get('/').get_data(as_text=True)
+        script = f"""
+const vm = require('node:vm');
+const source = {json.dumps(html)};
+const start = source.indexOf('let rangeRefreshId = 0;');
+const end = source.indexOf('function loadRange()', start);
+if (start < 0 || end < 0) throw new Error('range refresh helpers not found');
+const helpers = source.slice(start, end);
+const test = `
+let rendered = null;
+let resolveOld;
+let resolveNew;
+async function applyResponse(id, response) {{
+  const value = await response;
+  if (!isCurrentRangeRefresh(id)) return;
+  rendered = value;
+}}
+async function run() {{
+  const oldId = beginRangeRefresh();
+  const oldResponse = new Promise(resolve => {{ resolveOld = resolve; }});
+  const oldRequest = applyResponse(oldId, oldResponse);
+  const newId = beginRangeRefresh();
+  const newResponse = new Promise(resolve => {{ resolveNew = resolve; }});
+  const newRequest = applyResponse(newId, newResponse);
+  resolveNew('new range');
+  await newRequest;
+  resolveOld('old range');
+  await oldRequest;
+  if (rendered !== 'new range') throw new Error('stale response overwrote current range');
+}}
+run().catch(error => {{ console.error(error); process.exitCode = 1; }});
+`;
+new vm.Script(helpers + test).runInThisContext();
+"""
+        result = subprocess.run([node, '-e', script], capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_dashboard_template_includes_cost_breakdown_tooltip_logic(self):
         response = self.client.get('/')
