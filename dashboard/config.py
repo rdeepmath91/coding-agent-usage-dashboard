@@ -11,6 +11,23 @@ CODEX_SESSIONS_DIR = os.path.expanduser("~/.codex/sessions")
 CODEX_SOURCE_PATH = CODEX_STATE_PATH
 HERMES_STATE_PATH = os.path.expanduser("~/.hermes/state.db")
 
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8321
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+def server_settings(env: dict | None = None) -> tuple[str, int, bool]:
+    """Resolve bind host, port, and debug flag; loopback with no debug by default.
+
+    The dashboard exposes local usage and session metadata, so broader binding
+    and debug mode are explicit operator opt-ins.
+    """
+    env = os.environ if env is None else env
+    host = str(env.get("DASHBOARD_HOST") or DEFAULT_HOST).strip()
+    port = int(env.get("PORT", DEFAULT_PORT))
+    debug = str(env.get("DASHBOARD_DEBUG", "")).strip().lower() in {"1", "true", "yes", "on"}
+    return host, port, debug
+
 
 def default_cursor_state_path(platform_name: str | None = None, env: dict | None = None) -> str:
     """Return the default Cursor global-storage SQLite path for this platform."""

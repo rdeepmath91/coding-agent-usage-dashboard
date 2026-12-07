@@ -46,6 +46,17 @@ That creates the local environment from the committed lockfile.
 uv run python app.py
 ```
 
+The server binds to `127.0.0.1:8321` with Flask debug mode off by default.
+To expose it beyond loopback (for example from a container), opt in explicitly:
+
+```bash
+DASHBOARD_HOST=0.0.0.0 PORT=8321 uv run python app.py
+```
+
+Only do that on a trusted network: the dashboard exposes local usage and session
+metadata. Debug mode is also opt-in via `DASHBOARD_DEBUG=1` and must not be
+enabled on a shared interface.
+
 Then open:
 
 ```text
