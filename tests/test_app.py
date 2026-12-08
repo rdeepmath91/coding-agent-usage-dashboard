@@ -1883,6 +1883,21 @@ class DashboardApiTests(unittest.TestCase):
         finally:
             dashboard_config.DB_PATH = original
 
+    def test_settings_page_shows_unavailable_status_for_incompatible_opencode_schema(self):
+        incompatible = Path(self.tmpdir.name) / "opencode-v2.db"
+        build_incompatible_opencode_v2_db(incompatible)
+        original = dashboard_config.DB_PATH
+        try:
+            dashboard_config.DB_PATH = str(incompatible)
+            response = self.client.get('/settings')
+            self.assertEqual(response.status_code, 200)
+            html = response.get_data(as_text=True)
+            self.assertIn(display_like_app(incompatible), html)
+            self.assertIn('Unsupported schema', html)
+            self.assertNotIn('Active source', html)
+        finally:
+            dashboard_config.DB_PATH = original
+
     def test_overview_page_includes_clickable_metric_tooltips(self):
         response = self.client.get('/')
         self.assertEqual(response.status_code, 200)
