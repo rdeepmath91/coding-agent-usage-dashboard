@@ -119,6 +119,91 @@ def hermes_source_available() -> bool:
     return Path(HERMES_STATE_PATH).exists()
 
 
+OPENCODE_SUPPORTED_SCHEMA = {
+    "session": {"id", "title", "directory", "model", "tokens_input", "tokens_output", "summary_files", "summary_additions", "summary_deletions", "time_created", "time_updated"},
+    "message": {"session_id", "time_created", "data"},
+}
+
+
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str] | None:
+    try:
+        rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    except sqlite3.Error:
+        return None
+    if not rows:
+        return None
+    return {row[1] for row in rows}
+
+
+def opencode_source_status(db_path: str | None = None) -> dict:
+    """Return OpenCode source availability without reading conversation content.
+
+    Only the currently supported legacy schema (session/message tables with the
+    columns this adapter reads) is treated as active. Other schemas are reported
+    unavailable with an explicit reason; no field semantics are guessed.
+    """
+    path = db_path or DB_PATH
+    db_file = Path(path)
+    if not db_file.exists():
+        return {
+            "status": "placeholder",
+            "status_label": "No local DB",
+            "reason": "OpenCode database not found at the configured path.",
+        }
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    except sqlite3.Error as exc:
+        return {
+            "status": "unavailable",
+            "status_label": "Unavailable",
+            "reason": f"OpenCode database could not be opened read-only: {exc.__class__.__name__}.",
+        }
+    try:
+        try:
+            table_rows = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        except sqlite3.Error as exc:
+            return {
+                "status": "unavailable",
+                "status_label": "Unavailable",
+                "reason": f"OpenCode database schema could not be inspected: {exc.__class__.__name__}.",
+            }
+        tables = {row[0] for row in table_rows}
+        missing = [name for name in ("session", "message") if name not in tables]
+        if missing:
+            observed = ", ".join(sorted(name for name in ("session_v2", "session_message") if name in tables))
+            reason = (
+                "OpenCode database schema is incompatible with this dashboard adapter "
+                f"(missing required table(s): {', '.join(missing)})."
+            )
+            if observed:
+                reason += (
+                    f" Observed {observed} table(s), but their field semantics are not verified "
+                    "for this adapter; totals are not guessed."
+                )
+            return {
+                "status": "unavailable",
+                "status_label": "Unsupported schema",
+                "reason": reason,
+            }
+        for table, required in OPENCODE_SUPPORTED_SCHEMA.items():
+            columns = _table_columns(conn, table) or set()
+            missing_cols = sorted(required - columns)
+            if missing_cols:
+                return {
+                    "status": "unavailable",
+                    "status_label": "Unsupported schema",
+                    "reason": (
+                        "OpenCode database schema is missing required columns for this adapter "
+                        f"({table}: {', '.join(missing_cols)}); totals are not guessed."
+                    ),
+                }
+        return {"status": "active", "status_label": "Active source", "reason": None}
+    finally:
+        conn.close()
+
+
 def cursor_source_available() -> bool:
     """Return whether local Cursor composer state with token rows exists."""
     state_path = Path(CURSOR_STATE_PATH)
@@ -156,6 +241,14 @@ def current_tool_sources() -> list[dict]:
         item = dict(source)
         if item["id"] == "opencode":
             item["source_path"] = display_path(DB_PATH)
+            schema = opencode_source_status()
+            if schema["status"] != "active":
+                item.update({
+                    "status": schema["status"],
+                    "status_label": schema["status_label"],
+                    "source_type": "SQLite database",
+                    "metrics_note": schema["reason"],
+                })
         elif item["id"] == "codex" and codex_source_available():
             item.update({
                 "status": "active",

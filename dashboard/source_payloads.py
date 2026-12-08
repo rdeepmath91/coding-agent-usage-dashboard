@@ -98,17 +98,23 @@ def overview_token_totals(
     return totals
 
 
+def _opencode_unavailable(snapshot: dict) -> bool:
+    overview = (snapshot.get("opencode") or {}).get("overview") or {}
+    return bool(overview.get("source_error")) or overview.get("source_available") is False
+
+
 def _overview_totals_by_source(snapshot: dict) -> dict[str, dict]:
+    source_overviews: dict[str, dict] = {}
     opencode = snapshot["opencode"]["overview"]
-    source_overviews = {
-        "opencode": overview_token_totals(
+    if not _opencode_unavailable(snapshot):
+        source_overviews["opencode"] = overview_token_totals(
             opencode["total_sessions"],
             opencode["total_input"],
             opencode["total_output"],
             opencode["cache_read"],
             opencode["cache_write"],
+            opencode.get("metrics_note") or opencode.get("source_error"),
         )
-    }
     for spec in EXTERNAL_SOURCE_SPECS:
         overview = snapshot.get(spec["overview_key"])
         if not overview:
@@ -128,6 +134,7 @@ def _overview_totals_by_source(snapshot: dict) -> dict[str, dict]:
 def build_overview_payload(snapshot: dict, days: int | None) -> dict:
     row = dict(snapshot["opencode"]["overview"])
     row["days"] = days
+    opencode_unavailable = _opencode_unavailable(snapshot)
     source_overviews = _overview_totals_by_source(snapshot)
 
     row.update({
@@ -174,6 +181,8 @@ def build_overview_payload(snapshot: dict, days: int | None) -> dict:
     row["active_tool"] = "multiple" if len(counted_sources) > 1 else (counted_sources[0]["id"] if counted_sources else "opencode")
     row["active_tool_label"] = " + ".join(source["label"] for source in counted_sources) if counted_sources else "OpenCode"
     row["source_path"] = " + ".join(source["source_path"] for source in counted_sources) if counted_sources else display_path(dashboard_config.DB_PATH)
+    if opencode_unavailable:
+        row["metrics_note"] = row.get("source_error") or row.get("metrics_note")
 
     row["tool_sources"] = []
     for source in current_sources:
@@ -189,6 +198,8 @@ def build_overview_payload(snapshot: dict, days: int | None) -> dict:
                 "cache_read": None,
                 "cache_write": None,
             })
+            if item["id"] == "opencode" and opencode_unavailable:
+                item["metrics_note"] = row.get("source_error")
         row["tool_sources"].append(item)
     return row
 
@@ -214,10 +225,19 @@ def daily_records_for_tool(snapshot: dict, selected_tool_id: str | None) -> tupl
             return [], UNAVAILABLE_DAILY_MESSAGES[selected_tool_id]
         return records, None
 
+    opencode_error = ((snapshot.get("opencode") or {}).get("overview") or {}).get("source_error")
+    if selected_tool_id == "opencode":
+        if opencode_error:
+            return [], opencode_error
+        return list(snapshot["opencode"]["daily_records"]), None
+
     records = list(snapshot["opencode"]["daily_records"])
     if selected_tool_id is None:
         for spec in EXTERNAL_SOURCE_SPECS:
             records.extend(snapshot[spec["records_key"]])
+        if not records and opencode_error and not any(snapshot.get(spec["records_key"]) for spec in EXTERNAL_SOURCE_SPECS):
+            # Only OpenCode was in scope and it is unavailable.
+            return [], opencode_error
     return records, None
 
 

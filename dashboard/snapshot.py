@@ -14,7 +14,7 @@ from pathlib import Path
 from time import perf_counter
 
 from . import config as dashboard_config
-from .config import display_path
+from .config import display_path, opencode_source_status
 from .intervals import resolve_bounds
 from .pricing import chart_color, estimate_cost, normalize_model
 from .codex import aggregate_codex_models, codex_overview, codex_records
@@ -209,13 +209,60 @@ def _load_opencode_messages(
     return [dict(row) for row in rows]
 
 
+def _empty_opencode_snapshot(
+    days: int | None,
+    *,
+    error: str | None = None,
+    unavailable: bool = False,
+) -> dict:
+    overview = {
+        "total_sessions": 0,
+        "total_input": 0,
+        "total_output": 0,
+        "total_tokens": 0,
+        "session_tokens": 0,
+        "cache_read": 0,
+        "cache_write": 0,
+        "cache_total": 0,
+        "first_session": None,
+        "last_session": None,
+        "days": days,
+        "token_total_definition": "total token volume = input tokens + output tokens; includes cache read/write",
+        "input_token_definition": "input tokens = non-cache input + cache read + cache write",
+        "session_token_definition": "session tokens = non-cache input + output assistant-message tokens",
+    }
+    if unavailable:
+        overview["source_available"] = False
+    if error:
+        overview["source_error"] = error
+    return {
+        "overview": overview,
+        "models": [],
+        "daily_records": [],
+        "history": [],
+    }
+
+
 def _load_opencode_snapshot(
     days: int | None,
     start_ms: int | None = None,
     end_ms: int | None = None,
 ) -> dict:
-    sessions = _load_opencode_sessions(days, start_ms, end_ms)
-    messages = _load_opencode_messages(days, start_ms, end_ms)
+    status = opencode_source_status()
+    if status["status"] != "active":
+        reason = status.get("reason") or "OpenCode data is unavailable."
+        logger.warning("OpenCode source unavailable: %s", reason)
+        return _empty_opencode_snapshot(days, error=reason, unavailable=True)
+    try:
+        sessions = _load_opencode_sessions(days, start_ms, end_ms)
+        messages = _load_opencode_messages(days, start_ms, end_ms)
+    except (OSError, sqlite3.Error, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        logger.warning("OpenCode snapshot load failed (%s); leaving source unavailable", exc.__class__.__name__, exc_info=True)
+        reason = (
+            "OpenCode data could not be read safely "
+            f"({exc.__class__.__name__}); totals are not guessed."
+        )
+        return _empty_opencode_snapshot(days, error=reason, unavailable=True)
 
     overview = {
         "total_sessions": len(sessions),
