@@ -478,6 +478,14 @@ def api_refresh():
     """Return the last session timestamp so the UI can poll for updates."""
     if simulate_enabled():
         return jsonify({"last_updated": int(time.time() * 1000)})
+    schema = dashboard_config.opencode_source_status()
+    if schema["status"] != "active":
+        return jsonify({
+            "last_updated": 0,
+            "status": schema["status"],
+            "status_label": schema["status_label"],
+            "reason": schema.get("reason"),
+        })
     conn = get_db()
     cur = conn.execute(
         "SELECT MAX(time_updated) as max_ts FROM session"

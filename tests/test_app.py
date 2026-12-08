@@ -29,6 +29,43 @@ def display_like_app(path: Path) -> str:
     return raw.replace(HOME_PREFIX, "~/", 1) if raw.startswith(HOME_PREFIX) else raw
 
 
+
+
+def build_incompatible_opencode_v2_db(db_path: Path) -> None:
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE session_v2 (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            directory TEXT,
+            title TEXT,
+            model TEXT,
+            tokens_input INTEGER,
+            tokens_output INTEGER,
+            tokens_cache_read INTEGER,
+            tokens_cache_write INTEGER,
+            time_created INTEGER,
+            time_updated INTEGER
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE session_message (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            type TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL,
+            data TEXT NOT NULL
+        )
+        """
+    )
+    # No rows needed: schema incompatibility is the case under test.
+    conn.commit()
+    conn.close()
 def write_message(
     conn: sqlite3.Connection,
     *,
@@ -2599,6 +2636,100 @@ class ReviewScriptGuardTests(unittest.TestCase):
         self.assertIn('[[ "$CURRENT_BRANCH" == "main" && "$MODE" != "docs" ]]', content)
         self.assertIn('must run from a feature branch, not main', content)
         self.assertIn('git worktree add ../worktrees/<branch-slug> -b <branch> origin/main', content)
+
+
+class OpenCodeSchemaCompatibilityTests(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmpdir.name) / "opencode-v2.db"
+        build_incompatible_opencode_v2_db(self.db_path)
+        self.original_db_path = dashboard_config.DB_PATH
+        self.original_codex_state_path = dashboard_config.CODEX_STATE_PATH
+        self.original_codex_sessions_dir = dashboard_config.CODEX_SESSIONS_DIR
+        self.original_codex_source_path = dashboard_config.CODEX_SOURCE_PATH
+        self.original_hermes_state_path = dashboard_config.HERMES_STATE_PATH
+        self.original_cursor_state_path = dashboard_config.CURSOR_STATE_PATH
+        self.original_cursor_source_path = dashboard_config.CURSOR_SOURCE_PATH
+        dashboard_config.DB_PATH = str(self.db_path)
+        dashboard_config.CODEX_STATE_PATH = str(Path(self.tmpdir.name) / "missing-codex.sqlite")
+        dashboard_config.CODEX_SESSIONS_DIR = str(Path(self.tmpdir.name) / "codex-sessions")
+        dashboard_config.CODEX_SOURCE_PATH = dashboard_config.CODEX_STATE_PATH
+        dashboard_config.HERMES_STATE_PATH = str(Path(self.tmpdir.name) / "missing-hermes.db")
+        dashboard_config.CURSOR_STATE_PATH = str(Path(self.tmpdir.name) / "missing-cursor.vscdb")
+        dashboard_config.CURSOR_SOURCE_PATH = dashboard_config.CURSOR_STATE_PATH
+        dashboard_snapshot.clear_dashboard_snapshot_cache()
+        self.client = dashboard_app.app.test_client()
+
+    def tearDown(self):
+        dashboard_config.DB_PATH = self.original_db_path
+        dashboard_config.CODEX_STATE_PATH = self.original_codex_state_path
+        dashboard_config.CODEX_SESSIONS_DIR = self.original_codex_sessions_dir
+        dashboard_config.CODEX_SOURCE_PATH = self.original_codex_source_path
+        dashboard_config.HERMES_STATE_PATH = self.original_hermes_state_path
+        dashboard_config.CURSOR_STATE_PATH = self.original_cursor_state_path
+        dashboard_config.CURSOR_SOURCE_PATH = self.original_cursor_source_path
+        dashboard_snapshot.clear_dashboard_snapshot_cache()
+        self.tmpdir.cleanup()
+
+    def test_incompatible_schema_does_not_break_overview_and_is_not_counted(self):
+        response = self.client.get('/api/overview?days=30')
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+
+        self.assertEqual(payload['total_sessions'], 0)
+        self.assertEqual(payload['total_input'], 0)
+        self.assertEqual(payload['total_output'], 0)
+        self.assertEqual(payload['total_tokens'], 0)
+        self.assertEqual(payload['session_tokens'], 0)
+        self.assertEqual(payload['cache_read'], 0)
+        self.assertEqual(payload['cache_write'], 0)
+        sources = {item['id']: item for item in payload['tool_sources']}
+        opencode = sources['opencode']
+        self.assertEqual(opencode['status'], 'unavailable')
+        self.assertEqual(opencode['status_label'], 'Unsupported schema')
+        self.assertIn('session_v2', opencode.get('metrics_note', ''))
+        self.assertIn('session_message', opencode.get('metrics_note', ''))
+        self.assertIn('not verified', opencode.get('metrics_note', ''))
+        self.assertIsNone(opencode.get('sessions'))
+        self.assertIsNone(opencode.get('tokens_total'))
+        # other sources still present and unaffected
+        self.assertEqual(sources['codex']['status'], 'placeholder')
+        self.assertEqual(sources['hermes']['status'], 'placeholder')
+        self.assertEqual(sources['cursor']['status'], 'placeholder')
+
+    def test_incompatible_schema_models_daily_history_breakdown_safe(self):
+        models = self.client.get('/api/models?days=30')
+        self.assertEqual(models.status_code, 200)
+        self.assertEqual(models.get_json(), [])
+
+        daily = self.client.get('/api/daily?days=30&tool_id=opencode')
+        self.assertEqual(daily.status_code, 200)
+        daily_payload = daily.get_json()
+        self.assertEqual(daily_payload['data'], {})
+        self.assertIn('incompatible', daily_payload.get('error', '').lower())
+
+        history = self.client.get('/api/history?offset=0&limit=20')
+        self.assertEqual(history.status_code, 200)
+        self.assertEqual(history.get_json(), [])
+
+        breakdown = self.client.get('/api/breakdown?days=30')
+        self.assertEqual(breakdown.status_code, 200)
+        b = breakdown.get_json()
+        self.assertEqual(b.get('totals', {}).get('sessions', 0), 0)
+        self.assertEqual(b.get('totals', {}).get('session_tokens', 0), 0)
+        harnesses = b.get('harnesses') or []
+        opencode_rows = [row for row in harnesses if row.get('harness_id') == 'opencode']
+        self.assertEqual(opencode_rows, [])
+
+        refresh = self.client.get('/api/refresh')
+        self.assertEqual(refresh.status_code, 200)
+        refresh_payload = refresh.get_json()
+        self.assertEqual(refresh_payload.get('last_updated'), 0)
+        self.assertEqual(refresh_payload.get('status'), 'unavailable')
+        self.assertEqual(refresh_payload.get('status_label'), 'Unsupported schema')
+        self.assertIn('session_v2', refresh_payload.get('reason', ''))
+        self.assertIn('not verified', refresh_payload.get('reason', ''))
+
 
 
 if __name__ == '__main__':
