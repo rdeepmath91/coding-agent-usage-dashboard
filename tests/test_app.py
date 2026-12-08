@@ -304,6 +304,10 @@ class DashboardApiTests(unittest.TestCase):
             dashboard_config.server_settings({"DASHBOARD_DEBUG": "off"}),
             ("127.0.0.1", 8321, False),
         )
+        self.assertEqual(
+            dashboard_config.server_settings({"DASHBOARD_HOST": "   "}),
+            ("127.0.0.1", 8321, False),
+        )
 
     def test_server_settings_require_explicit_opt_in_for_broader_exposure(self):
         self.assertEqual(

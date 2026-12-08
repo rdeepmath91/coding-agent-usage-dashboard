@@ -23,7 +23,7 @@ def server_settings(env: dict | None = None) -> tuple[str, int, bool]:
     and debug mode are explicit operator opt-ins.
     """
     env = os.environ if env is None else env
-    host = str(env.get("DASHBOARD_HOST") or DEFAULT_HOST).strip()
+    host = str(env.get("DASHBOARD_HOST") or "").strip() or DEFAULT_HOST
     port = int(env.get("PORT", DEFAULT_PORT))
     debug = str(env.get("DASHBOARD_DEBUG", "")).strip().lower() in {"1", "true", "yes", "on"}
     return host, port, debug
