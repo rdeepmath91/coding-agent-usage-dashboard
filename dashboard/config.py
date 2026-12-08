@@ -20,12 +20,15 @@ def server_settings(env: dict | None = None) -> tuple[str, int, bool]:
     """Resolve bind host, port, and debug flag; loopback with no debug by default.
 
     The dashboard exposes local usage and session metadata, so broader binding
-    and debug mode are explicit operator opt-ins.
+    and debug mode are explicit operator opt-ins. Debug is only allowed on a
+    loopback host.
     """
     env = os.environ if env is None else env
     host = str(env.get("DASHBOARD_HOST") or "").strip() or DEFAULT_HOST
     port = int(env.get("PORT", DEFAULT_PORT))
     debug = str(env.get("DASHBOARD_DEBUG", "")).strip().lower() in {"1", "true", "yes", "on"}
+    if debug and host not in LOOPBACK_HOSTS:
+        raise ValueError("DASHBOARD_DEBUG requires a loopback host")
     return host, port, debug
 
 
