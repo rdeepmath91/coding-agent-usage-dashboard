@@ -17,7 +17,7 @@ from . import config as dashboard_config
 from .config import display_path, opencode_source_status
 from .intervals import resolve_bounds
 from .pricing import chart_color, estimate_cost, normalize_model
-from .codex import aggregate_codex_models, codex_overview, codex_records
+from .codex_loader import clear_codex_loader_cache, load_codex_snapshot
 from .sources import (
     aggregate_cursor_models,
     aggregate_hermes_models,
@@ -100,6 +100,9 @@ def _snapshot_key(
     start_ms: int | None = None,
     end_ms: int | None = None,
 ) -> tuple:
+    # Codex rollout content scans are intentionally excluded: stat'ing thousands
+    # of rollout files can hang the overview before cache lookup. Codex freshness
+    # uses cheap state-db signatures plus bounded loader TTL/cooldown behavior.
     return (
         days,
         start_ms,
@@ -107,7 +110,6 @@ def _snapshot_key(
         _snapshot_relative_range_bucket(days, start_ms, end_ms),
         *_sqlite_live_signatures(dashboard_config.DB_PATH),
         *_sqlite_live_signatures(dashboard_config.CODEX_STATE_PATH),
-        *_codex_rollout_signatures(),
         _file_signature(dashboard_config.CODEX_SESSIONS_DIR),
         *_sqlite_live_signatures(dashboard_config.HERMES_STATE_PATH),
         *_sqlite_live_signatures(dashboard_config.CURSOR_STATE_PATH),
@@ -479,9 +481,16 @@ def _build_snapshot(
     _profile(f"snapshot opencode days={days}", opencode_started)
 
     codex_started = perf_counter()
-    snapshot["codex_records"] = codex_records(days, start_ms=start_ms, end_ms=end_ms)
-    snapshot["codex_overview"] = codex_overview(days, records=snapshot["codex_records"])
-    snapshot["codex_models"] = aggregate_codex_models(days, records=snapshot["codex_records"])
+    codex = load_codex_snapshot(days, start_ms, end_ms)
+    snapshot["codex_records"] = codex.get("records", [])
+    snapshot["codex_overview"] = codex.get("overview")
+    snapshot["codex_models"] = codex.get("models", [])
+    snapshot["codex_status"] = {
+        "status": codex.get("status", "ok"),
+        "status_label": codex.get("status_label"),
+        "reason": codex.get("reason"),
+        "partial": bool(codex.get("partial")),
+    }
     _profile(f"snapshot codex days={days}", codex_started)
 
     hermes_started = perf_counter()
@@ -523,12 +532,16 @@ def load_dashboard_snapshot(
             builder = False
 
     if not builder:
-        inflight.wait()
+        # Avoid hanging forever if a builder is stuck; the Codex loader has its own
+        # budget, but other sources should also fail safe.
+        waited = inflight.wait(timeout=30)
         with _SNAPSHOT_LOCK:
             cached = _SNAPSHOT_CACHE.get(key)
             if cached is not None:
                 _SNAPSHOT_CACHE.move_to_end(key)
                 return cached
+        if not waited:
+            logger.warning("Snapshot build still in flight after wait timeout (days=%s)", days)
         return load_dashboard_snapshot(days, start_ms, end_ms)
 
     try:
@@ -556,3 +569,4 @@ def clear_dashboard_snapshot_cache() -> None:
     with _SNAPSHOT_LOCK:
         _SNAPSHOT_CACHE.clear()
         _SNAPSHOT_IN_FLIGHT.clear()
+    clear_codex_loader_cache()

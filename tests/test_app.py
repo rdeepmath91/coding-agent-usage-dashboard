@@ -12,6 +12,8 @@ from pathlib import Path
 import app as dashboard_app
 from dashboard import config as dashboard_config
 from dashboard import codex as dashboard_codex
+from dashboard import codex_loader as dashboard_codex_loader
+import os
 from dashboard import pricing as dashboard_pricing
 from dashboard import sources as dashboard_sources
 from dashboard.daily import build_daily_from_model_records
@@ -780,35 +782,72 @@ class DashboardApiTests(unittest.TestCase):
         self.assertEqual(build_snapshot.call_count, 2)
         self.assertIsNot(first, second)
 
-    def test_dashboard_snapshot_cache_includes_codex_rollout_signatures(self):
+    def test_dashboard_snapshot_key_excludes_codex_rollout_file_scans(self):
         self._write_codex_fixture()
         dashboard_snapshot.clear_dashboard_snapshot_cache()
 
-        with mock.patch.object(dashboard_snapshot, "_build_snapshot", wraps=dashboard_snapshot._build_snapshot) as build_snapshot:
-            first = dashboard_snapshot.load_dashboard_snapshot(30)
-            self.codex_rollout_path.write_text(
-                self.codex_rollout_path.read_text(encoding='utf-8') + '\n' + json.dumps({
-                    "timestamp": "2026-05-30T00:03:00Z",
-                    "type": "event_msg",
-                    "payload": {
-                        "type": "task_complete",
-                        "info": {
-                            "total_token_usage": {
-                                "input_tokens": 1800,
-                                "cached_input_tokens": 500,
-                                "output_tokens": 300,
-                                "reasoning_output_tokens": 50,
-                                "total_tokens": 2100,
-                            }
-                        },
-                    },
-                }) + '\n',
-                encoding='utf-8',
-            )
-            second = dashboard_snapshot.load_dashboard_snapshot(30)
+        with mock.patch.object(dashboard_snapshot, "_codex_rollout_signatures") as rollout_sigs:
+            rollout_sigs.side_effect = AssertionError("shared snapshot key must not scan codex rollouts")
+            dashboard_snapshot.load_dashboard_snapshot(30)
 
-        self.assertEqual(build_snapshot.call_count, 2)
-        self.assertIsNot(first, second)
+        self.assertFalse(rollout_sigs.called)
+
+    def test_overview_returns_partial_when_codex_loader_times_out(self):
+        self._write_codex_fixture()
+        dashboard_snapshot.clear_dashboard_snapshot_cache()
+
+        def slow_compute(*args, **kwargs):
+            time.sleep(0.3)
+            return {"records": [], "overview": None, "models": [], "status": "ok", "status_label": "Active source", "reason": None, "partial": False}
+
+        with mock.patch.dict(os.environ, {"DASHBOARD_CODEX_BUDGET_SECONDS": "0.05", "DASHBOARD_CODEX_COOLDOWN_SECONDS": "0.01"}, clear=False):
+            with mock.patch.object(dashboard_codex_loader, "_compute_codex_payload", side_effect=slow_compute):
+                started = time.perf_counter()
+                response = self.client.get('/api/overview?days=30')
+                elapsed = time.perf_counter() - started
+
+        self.assertEqual(response.status_code, 200)
+        self.assertLess(elapsed, 2.0)
+        payload = response.get_json()
+        self.assertTrue(payload.get('partial'))
+        sources = {item['id']: item for item in payload['tool_sources']}
+        self.assertEqual(sources['codex']['status'], 'degraded')
+        self.assertIn('timed out', (sources['codex'].get('metrics_note') or '').lower())
+        self.assertIsNone(sources['codex'].get('sessions'))
+        # Healthy OpenCode totals remain visible.
+        self.assertGreater(payload['total_sessions'], 0)
+        self.assertGreater(payload['total_tokens'], 0)
+
+    def test_codex_loader_marks_busy_when_job_already_running(self):
+        self._write_codex_fixture()
+        dashboard_codex_loader.clear_codex_loader_cache()
+
+        def slow_compute(*args, **kwargs):
+            time.sleep(0.4)
+            return dashboard_codex_loader._compute_codex_payload.__wrapped__(*args, **kwargs) if hasattr(dashboard_codex_loader._compute_codex_payload, '__wrapped__') else {"records": [], "overview": None, "models": [], "status": "ok", "status_label": "Active source", "reason": None, "partial": False}
+
+        # Easier: directly exercise busy path by injecting an in-flight job.
+        import multiprocessing as mp
+        ctx = mp.get_context("fork") if "fork" in mp.get_all_start_methods() else mp.get_context()
+        q = ctx.Queue()
+        proc = ctx.Process(target=time.sleep, args=(0.4,))
+        proc.start()
+        key = dashboard_codex_loader._job_key(30, None, None)
+        with dashboard_codex_loader._CODEX_LOCK:
+            dashboard_codex_loader._CODEX_INFLIGHT[key] = {"process": proc, "queue": q, "started_at": time.monotonic()}
+        try:
+            result = dashboard_codex_loader.load_codex_snapshot(30)
+        finally:
+            proc.join(timeout=1)
+            with dashboard_codex_loader._CODEX_LOCK:
+                dashboard_codex_loader._CODEX_INFLIGHT.pop(key, None)
+            try:
+                q.close(); q.join_thread()
+            except Exception:
+                pass
+        self.assertTrue(result.get('partial'))
+        self.assertEqual(result.get('status'), 'degraded')
+        self.assertIn('busy', (result.get('reason') or '').lower())
 
     def test_dashboard_snapshot_refreshes_relative_ranges_when_time_bucket_changes(self):
         dashboard_snapshot.clear_dashboard_snapshot_cache()
