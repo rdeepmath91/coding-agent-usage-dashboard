@@ -311,15 +311,17 @@ class DashboardApiTests(unittest.TestCase):
 
     def test_server_settings_require_explicit_opt_in_for_broader_exposure(self):
         self.assertEqual(
-            dashboard_config.server_settings(
-                {"DASHBOARD_HOST": "0.0.0.0", "PORT": "9000", "DASHBOARD_DEBUG": "1"}
-            ),
-            ("0.0.0.0", 9000, True),
+            dashboard_config.server_settings({"DASHBOARD_HOST": "0.0.0.0", "PORT": "9000"}),
+            ("0.0.0.0", 9000, False),
         )
         self.assertEqual(
             dashboard_config.server_settings({"DASHBOARD_HOST": "", "DASHBOARD_DEBUG": "true"}),
             ("127.0.0.1", 8321, True),
         )
+
+    def test_server_settings_reject_debug_on_non_loopback_host(self):
+        with self.assertRaisesRegex(ValueError, "DASHBOARD_DEBUG requires a loopback host"):
+            dashboard_config.server_settings({"DASHBOARD_HOST": "0.0.0.0", "DASHBOARD_DEBUG": "1"})
 
     def test_main_binds_safe_defaults_and_honors_opt_in(self):
         with mock.patch.object(dashboard_app.app, "run") as run, mock.patch("builtins.print"):
@@ -327,8 +329,14 @@ class DashboardApiTests(unittest.TestCase):
         run.assert_called_once_with(host="127.0.0.1", port=8321, debug=False)
 
         with mock.patch.object(dashboard_app.app, "run") as run, mock.patch("builtins.print"):
+            dashboard_app.main({"DASHBOARD_HOST": "0.0.0.0", "PORT": "9000"})
+        run.assert_called_once_with(host="0.0.0.0", port=9000, debug=False)
+
+    def test_main_rejects_debug_on_non_loopback_host(self):
+        with mock.patch.object(dashboard_app.app, "run") as run, mock.patch("builtins.print"), \
+                self.assertRaisesRegex(ValueError, "DASHBOARD_DEBUG requires a loopback host"):
             dashboard_app.main({"DASHBOARD_HOST": "0.0.0.0", "PORT": "9000", "DASHBOARD_DEBUG": "yes"})
-        run.assert_called_once_with(host="0.0.0.0", port=9000, debug=True)
+        run.assert_not_called()
 
     def test_codex_tool_source_filter_returns_empty_result_when_data_missing(self):
         response = self.client.get('/api/daily?days=30&tool_id=codex')
