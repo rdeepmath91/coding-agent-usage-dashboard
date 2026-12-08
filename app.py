@@ -173,11 +173,37 @@ def empty_daily_response(
 ):
     return jsonify(empty_daily_payload(top_n, selected_tool_id, error_message, interval))
 
-def simulate_enabled() -> bool:
-    raw = request.args.get("simulate") or request.args.get("demo") or os.environ.get("DASHBOARD_SIMULATE")
+SIMULATE_TRUTHY_VALUES = {"1", "true", "yes", "on"}
+SIMULATE_FALSEY_VALUES = {"0", "false", "no", "off", ""}
+
+
+class SimulateModeError(ValueError):
+    pass
+
+
+def _parse_simulate_flag(raw: object | None) -> bool | None:
     if raw is None:
+        return None
+    value = str(raw).strip().lower()
+    if value in SIMULATE_TRUTHY_VALUES:
+        return True
+    if value in SIMULATE_FALSEY_VALUES:
         return False
-    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+    raise SimulateModeError(f"Invalid simulate value: {raw!r}. Use one of 1,true,yes,on,0,false,no,off.")
+
+
+def simulate_enabled() -> bool:
+    # Environment default is only used when no request flag is present.
+    query_value = request.args.get("simulate")
+    if query_value is None:
+        query_value = request.args.get("demo")
+    if query_value is not None:
+        return bool(_parse_simulate_flag(query_value))
+    return bool(_parse_simulate_flag(os.environ.get("DASHBOARD_SIMULATE")))
+
+
+def simulate_error_response(exc: SimulateModeError):
+    return jsonify({"error": str(exc), "simulate": None}), 400
 
 
 def profile_endpoint(name: str, start: float) -> None:
@@ -196,8 +222,12 @@ def api_overview():
         interval = requested_interval(default_days=None)
     except IntervalError as exc:
         return interval_error_response(exc)
+    try:
+        simulated = simulate_enabled()
+    except SimulateModeError as exc:
+        return simulate_error_response(exc)
     interval_metadata = interval.metadata()
-    if simulate_enabled():
+    if simulated:
         sim_start = interval.start_date if interval.explicit else None
         sim_end = interval.end_date if interval.explicit else None
         overview = build_simulated_dataset(
@@ -222,7 +252,11 @@ def api_models():
         interval = requested_interval(default_days=30)
     except IntervalError as exc:
         return interval_error_response(exc)
-    if simulate_enabled():
+    try:
+        is_sim = simulate_enabled()
+    except SimulateModeError as exc:
+        return simulate_error_response(exc)
+    if is_sim:
         sim_start = interval.start_date if interval.explicit else None
         sim_end = interval.end_date if interval.explicit else None
         simulated = build_simulated_dataset(
@@ -247,7 +281,11 @@ def api_breakdown():
         interval = requested_interval(default_days=30)
     except IntervalError as exc:
         return interval_error_response(exc)
-    if simulate_enabled():
+    try:
+        is_sim = simulate_enabled()
+    except SimulateModeError as exc:
+        return simulate_error_response(exc)
+    if is_sim:
         sim_start = interval.start_date if interval.explicit else None
         sim_end = interval.end_date if interval.explicit else None
         simulated = build_simulated_dataset(
@@ -300,7 +338,11 @@ def api_daily():
             }),
             400,
         )
-    if simulate_enabled():
+    try:
+        is_sim = simulate_enabled()
+    except SimulateModeError as exc:
+        return simulate_error_response(exc)
+    if is_sim:
         sim_start = interval.start_date if interval.explicit else None
         sim_end = interval.end_date if interval.explicit else None
         simulated = build_simulated_dataset(
@@ -449,8 +491,12 @@ def api_usage_history():
         interval = requested_interval(default_days=None)
     except IntervalError as exc:
         return interval_error_response(exc)
+    try:
+        is_sim = simulate_enabled()
+    except SimulateModeError as exc:
+        return simulate_error_response(exc)
 
-    if simulate_enabled():
+    if is_sim:
         sim_start = interval.start_date if interval.explicit else None
         sim_end = interval.end_date if interval.explicit else None
         history = build_simulated_dataset(
@@ -476,7 +522,11 @@ def api_usage_history():
 @app.route("/api/refresh")
 def api_refresh():
     """Return the last session timestamp so the UI can poll for updates."""
-    if simulate_enabled():
+    try:
+        is_sim = simulate_enabled()
+    except SimulateModeError as exc:
+        return simulate_error_response(exc)
+    if is_sim:
         return jsonify({"last_updated": int(time.time() * 1000)})
     conn = get_db()
     cur = conn.execute(

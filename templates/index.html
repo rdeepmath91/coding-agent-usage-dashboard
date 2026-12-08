@@ -1706,10 +1706,22 @@ function rangeQuery() {
   return `from=${encodeURIComponent(currentFromDate)}&to=${encodeURIComponent(currentToDate)}`;
 }
 
+const SIMULATE_TRUTHY_VALUES = new Set(['1', 'true', 'yes', 'on']);
+const SIMULATE_FALSEY_VALUES = new Set(['0', 'false', 'no', 'off', '']);
+
+function simulateModeParam() {
+  const raw = pageSearch.has('simulate') ? pageSearch.get('simulate') : pageSearch.get('demo');
+  if (raw === null) return null;
+  const normalized = String(raw).trim().toLowerCase();
+  if (SIMULATE_TRUTHY_VALUES.has(normalized)) return '1';
+  if (SIMULATE_FALSEY_VALUES.has(normalized)) return null;
+  // Invalid: forward the raw value so backend returns an explicit error.
+  return String(raw);
+}
+
 function simulateQuerySuffix() {
-  return pageSearch.get('simulate') === '1' || pageSearch.get('demo') === '1'
-    ? '&simulate=1'
-    : '';
+  const value = simulateModeParam();
+  return value === null ? '' : `&simulate=${encodeURIComponent(value)}`;
 }
 
 function setRangeButtonState(activeButton = null) {

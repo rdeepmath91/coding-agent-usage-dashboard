@@ -2259,6 +2259,49 @@ new vm.Script(helpers + test).runInThisContext();
         self.assertTrue(all(item['id'].startswith('sim-') for item in history))
         self.assertGreaterEqual(len({item['tool_id'] for item in history}), 2)
 
+    def test_simulated_mode_accepts_truthy_aliases_across_endpoints(self):
+        truthy = ['1', 'true', 'TRUE', 'yes', 'on', ' true ']
+        for value in truthy:
+            overview = self.client.get(f'/api/overview?simulate={value}&days=31')
+            self.assertEqual(overview.status_code, 200, value)
+            payload = overview.get_json()
+            self.assertEqual(payload['source_path'], 'simulated multi-source dataset', value)
+
+            daily = self.client.get(f'/api/daily?demo={value}&days=7&top_n=4')
+            self.assertEqual(daily.status_code, 200, value)
+            self.assertTrue(daily.get_json()['dates'], value)
+
+            models = self.client.get(f'/api/models?simulate={value}&days=31')
+            self.assertEqual(models.status_code, 200, value)
+            self.assertTrue(models.get_json(), value)
+
+            history = self.client.get(f'/api/usage-history?demo={value}&limit=3')
+            self.assertEqual(history.status_code, 200, value)
+            history_payload = history.get_json()
+            self.assertEqual(len(history_payload), 3, value)
+            self.assertTrue(all(item['id'].startswith('sim-') for item in history_payload), value)
+
+            breakdown = self.client.get(f'/api/breakdown?simulate={value}&days=31')
+            self.assertEqual(breakdown.status_code, 200, value)
+            self.assertEqual(breakdown.get_json()['totals']['sessions'], payload['total_sessions'], value)
+
+    def test_simulated_mode_falsey_values_do_not_enable_simulation(self):
+        for value in ['0', 'false', 'no', 'off', '']:
+            overview = self.client.get(f'/api/overview?simulate={value}&days=30')
+            self.assertEqual(overview.status_code, 200, value)
+            payload = overview.get_json()
+            self.assertNotEqual(payload.get('source_path'), 'simulated multi-source dataset', value)
+
+    def test_invalid_simulate_value_returns_explicit_error(self):
+        response = self.client.get('/api/overview?simulate=maybe&days=30')
+        self.assertEqual(response.status_code, 400)
+        payload = response.get_json()
+        self.assertIn('Invalid simulate value', payload['error'])
+
+        demo = self.client.get('/api/daily?demo=wat&days=7')
+        self.assertEqual(demo.status_code, 400)
+        self.assertIn('Invalid simulate value', demo.get_json()['error'])
+
     def test_estimate_cost_marks_paid_cache_write_without_price_partial(self):
         original_cache = dict(dashboard_pricing.PRICING_CACHE)
         try:
