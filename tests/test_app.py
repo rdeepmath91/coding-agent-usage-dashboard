@@ -14,6 +14,7 @@ from dashboard import config as dashboard_config
 from dashboard import codex as dashboard_codex
 from dashboard import codex_loader as dashboard_codex_loader
 import os
+import threading
 from dashboard import pricing as dashboard_pricing
 from dashboard import sources as dashboard_sources
 from dashboard.daily import build_daily_from_model_records
@@ -822,11 +823,6 @@ class DashboardApiTests(unittest.TestCase):
         self._write_codex_fixture()
         dashboard_codex_loader.clear_codex_loader_cache()
 
-        def slow_compute(*args, **kwargs):
-            time.sleep(0.4)
-            return dashboard_codex_loader._compute_codex_payload.__wrapped__(*args, **kwargs) if hasattr(dashboard_codex_loader._compute_codex_payload, '__wrapped__') else {"records": [], "overview": None, "models": [], "status": "ok", "status_label": "Active source", "reason": None, "partial": False}
-
-        # Easier: directly exercise busy path by injecting an in-flight job.
         import multiprocessing as mp
         ctx = mp.get_context("fork") if "fork" in mp.get_all_start_methods() else mp.get_context()
         q = ctx.Queue()
@@ -834,13 +830,14 @@ class DashboardApiTests(unittest.TestCase):
         proc.start()
         key = dashboard_codex_loader._job_key(30, None, None)
         with dashboard_codex_loader._CODEX_LOCK:
-            dashboard_codex_loader._CODEX_INFLIGHT[key] = {"process": proc, "queue": q, "started_at": time.monotonic()}
+            dashboard_codex_loader._CODEX_INFLIGHT["job"] = {"key": key, "process": proc, "queue": q, "started_at": time.monotonic()}
         try:
             result = dashboard_codex_loader.load_codex_snapshot(30)
         finally:
             proc.join(timeout=1)
             with dashboard_codex_loader._CODEX_LOCK:
-                dashboard_codex_loader._CODEX_INFLIGHT.pop(key, None)
+                if dashboard_codex_loader._CODEX_INFLIGHT.get("job", {}).get("key") == key:
+                    dashboard_codex_loader._CODEX_INFLIGHT["job"] = None
             try:
                 q.close(); q.join_thread()
             except Exception:
@@ -848,6 +845,105 @@ class DashboardApiTests(unittest.TestCase):
         self.assertTrue(result.get('partial'))
         self.assertEqual(result.get('status'), 'degraded')
         self.assertIn('busy', (result.get('reason') or '').lower())
+
+    def test_codex_loader_returns_large_successful_payload(self):
+        self._write_codex_fixture()
+        dashboard_codex_loader.clear_codex_loader_cache()
+        big = "x" * (1024 * 1024)
+
+        def big_compute(*args, **kwargs):
+            return {
+                "records": [{"id": "r1", "blob": big, "session_id": "r1", "date": "2026-05-30", "model": "openai/gpt-5", "messages": 1, "tokens_input": 1, "tokens_output": 1, "tokens_total": 2, "cache_read": 0, "cache_write": 0, "tool_id": "codex", "provider": "openai", "model_id": "gpt-5", "chart_model_id": "openai/gpt-5", "label": "gpt-5", "timestamp": 0}],
+                "overview": {"total_sessions": 1, "total_input": 1, "total_output": 1, "total_tokens": 2, "cache_read": 0, "cache_write": 0, "first_session": "2026-05-30", "last_session": "2026-05-30"},
+                "models": [],
+                "status": "ok",
+                "status_label": "Active source",
+                "reason": None,
+                "partial": False,
+            }
+
+        with mock.patch.dict(os.environ, {"DASHBOARD_CODEX_BUDGET_SECONDS": "2.0"}, clear=False):
+            with mock.patch.object(dashboard_codex_loader, "_compute_codex_payload", side_effect=big_compute):
+                result = dashboard_codex_loader.load_codex_snapshot(30)
+
+        self.assertFalse(result.get('partial'))
+        self.assertEqual(result.get('status'), 'ok')
+        self.assertEqual(len((result.get('records') or [{}])[0].get('blob') or ''), 1024 * 1024)
+
+    def test_codex_loader_busy_is_global_across_ranges(self):
+        self._write_codex_fixture()
+        dashboard_codex_loader.clear_codex_loader_cache()
+
+        import multiprocessing as mp
+        ctx = mp.get_context("fork") if "fork" in mp.get_all_start_methods() else mp.get_context()
+        q = ctx.Queue()
+        proc = ctx.Process(target=time.sleep, args=(0.4,))
+        proc.start()
+        key30 = dashboard_codex_loader._job_key(30, None, None)
+        with dashboard_codex_loader._CODEX_LOCK:
+            dashboard_codex_loader._CODEX_INFLIGHT["job"] = {"key": key30, "process": proc, "queue": q, "started_at": time.monotonic()}
+        try:
+            result = dashboard_codex_loader.load_codex_snapshot(7)
+        finally:
+            proc.join(timeout=1)
+            with dashboard_codex_loader._CODEX_LOCK:
+                if dashboard_codex_loader._CODEX_INFLIGHT.get("job", {}).get("key") == key30:
+                    dashboard_codex_loader._CODEX_INFLIGHT["job"] = None
+            try:
+                q.close(); q.join_thread()
+            except Exception:
+                pass
+
+        self.assertTrue(result.get('partial'))
+        self.assertEqual(result.get('status'), 'degraded')
+        self.assertIn('busy', (result.get('reason') or '').lower())
+
+    def test_snapshot_does_not_cache_partial_codex_and_recovers(self):
+        self._write_codex_fixture()
+        dashboard_snapshot.clear_dashboard_snapshot_cache()
+        calls = {"n": 0}
+
+        def flaky_codex(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {"records": [], "overview": None, "models": [], "status": "degraded", "status_label": "Degraded", "reason": "Codex timed out while reading local rollout data.", "partial": True}
+            return {
+                "records": [{"session_id": "c1", "date": "2026-05-30", "model": "openai/gpt-5", "messages": 1, "tokens_input": 1, "tokens_output": 1, "tokens_total": 2, "cache_read": 0, "cache_write": 0, "tool_id": "codex", "provider": "openai", "model_id": "gpt-5", "chart_model_id": "openai/gpt-5", "label": "gpt-5", "timestamp": 0, "id": "c1", "created": "2026-05-30 00:00:00", "created_at": "2026-05-30 00:00:00", "updated": "2026-05-30 00:00:00", "title": "t", "directory": None, "tool": "Codex CLI", "tool_color": "#BA68C8", "source_path": "x"}],
+                "overview": {"total_sessions": 1, "total_input": 1, "total_output": 1, "total_tokens": 2, "cache_read": 0, "cache_write": 0, "first_session": "2026-05-30", "last_session": "2026-05-30"},
+                "models": [],
+                "status": "ok",
+                "status_label": "Active source",
+                "reason": None,
+                "partial": False,
+            }
+
+        with mock.patch.object(dashboard_snapshot, "load_codex_snapshot", side_effect=flaky_codex):
+            first = dashboard_snapshot.load_dashboard_snapshot(30)
+            second = dashboard_snapshot.load_dashboard_snapshot(30)
+
+        self.assertTrue((first.get("codex_status") or {}).get("partial"))
+        self.assertFalse((second.get("codex_status") or {}).get("partial"))
+        self.assertEqual(calls["n"], 2)
+
+    def test_snapshot_follower_does_not_rewait_forever_on_held_builder(self):
+        dashboard_snapshot.clear_dashboard_snapshot_cache()
+        key = dashboard_snapshot._snapshot_key(30, None, None)
+        held = threading.Event()
+        with dashboard_snapshot._SNAPSHOT_LOCK:
+            dashboard_snapshot._SNAPSHOT_IN_FLIGHT[key] = held
+
+        real_wait = threading.Event.wait
+
+        def fast_wait(self, timeout=None):
+            return real_wait(self, 0.01)
+
+        try:
+            with mock.patch.object(threading.Event, "wait", autospec=True, side_effect=fast_wait):
+                with self.assertRaises(RuntimeError):
+                    dashboard_snapshot.load_dashboard_snapshot(30)
+        finally:
+            with dashboard_snapshot._SNAPSHOT_LOCK:
+                dashboard_snapshot._SNAPSHOT_IN_FLIGHT.pop(key, None)
 
     def test_dashboard_snapshot_refreshes_relative_ranges_when_time_bucket_changes(self):
         dashboard_snapshot.clear_dashboard_snapshot_cache()

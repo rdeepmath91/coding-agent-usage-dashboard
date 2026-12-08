@@ -542,7 +542,18 @@ def load_dashboard_snapshot(
                 return cached
         if not waited:
             logger.warning("Snapshot build still in flight after wait timeout (days=%s)", days)
-        return load_dashboard_snapshot(days, start_ms, end_ms)
+            raise RuntimeError("Dashboard snapshot build timed out; retry shortly.")
+        # Builder finished but left no cache (likely failed). Retry as builder.
+        with _SNAPSHOT_LOCK:
+            inflight = _SNAPSHOT_IN_FLIGHT.get(key)
+            if inflight is None:
+                inflight = threading.Event()
+                _SNAPSHOT_IN_FLIGHT[key] = inflight
+                builder = True
+            else:
+                builder = False
+        if not builder:
+            raise RuntimeError("Dashboard snapshot build failed; retry shortly.")
 
     try:
         snapshot = _build_snapshot(days, start_ms, end_ms)
@@ -554,10 +565,13 @@ def load_dashboard_snapshot(
         raise
 
     with _SNAPSHOT_LOCK:
-        _SNAPSHOT_CACHE[key] = snapshot
-        _SNAPSHOT_CACHE.move_to_end(key)
-        while len(_SNAPSHOT_CACHE) > SNAPSHOT_CACHE_LIMIT:
-            _SNAPSHOT_CACHE.popitem(last=False)
+        codex_status = snapshot.get("codex_status") or {}
+        is_partial = bool(codex_status.get("partial"))
+        if not is_partial:
+            _SNAPSHOT_CACHE[key] = snapshot
+            _SNAPSHOT_CACHE.move_to_end(key)
+            while len(_SNAPSHOT_CACHE) > SNAPSHOT_CACHE_LIMIT:
+                _SNAPSHOT_CACHE.popitem(last=False)
         inflight = _SNAPSHOT_IN_FLIGHT.pop(key, None)
         if inflight is not None:
             inflight.set()
