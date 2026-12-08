@@ -2228,6 +2228,61 @@ new vm.Script(helpers + test).runInThisContext();
         self.assertIn('renderModelTable(currentModels);', html)
         self.assertIn('chart-filter-detail', html)
 
+    def test_dashboard_template_forwards_raw_simulate_flag_and_surfaces_invalid_mode_error(self):
+        response = self.client.get('/')
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+
+        # F1: forward raw simulate/demo query value when present (including explicit false/empty).
+        # No client-side truthy/falsey normalization; backend owns mode semantics and query-over-env precedence.
+        self.assertIn("const raw = pageSearch.has('simulate') ? pageSearch.get('simulate') : pageSearch.get('demo');", html)
+        self.assertIn("return raw === null ? '' : `&simulate=${encodeURIComponent(raw)}`;", html)
+        self.assertNotIn('SIMULATE_TRUTHY_VALUES', html)
+        self.assertNotIn('SIMULATE_FALSEY_VALUES', html)
+
+        # F2: invalid simulate mode must surface a visible UI error before rendering overview data.
+        self.assertIn("const d = await r.json().catch(() => ({}));", html)
+        self.assertIn("if (!r.ok) {", html)
+        self.assertIn("const message = (d && typeof d.error === 'string' && d.error) ? d.error : `Request failed (${r.status})`;", html)
+        self.assertIn("setRangeError(message);", html)
+        self.assertIn("document.getElementById('db-path-display').textContent = `Error: ${message}`;", html)
+        # Ensure the error return happens before rendering counters/cards.
+        overview_block = html.split('async function loadOverview', 1)[1].split('async function loadModels', 1)[0]
+        self.assertLess(overview_block.index("setRangeError(message);"), overview_block.index("currentOverview = d;"))
+        self.assertIn("setRangeError('');", overview_block)
+
+        # Source-level emitted-request assertion (no browser dependency): explicit false/empty overrides are forwarded raw.
+        script = r"""
+const pageSearch = new URLSearchParams(process.argv[1]);
+function simulateQuerySuffix() {
+  const raw = pageSearch.has('simulate') ? pageSearch.get('simulate') : pageSearch.get('demo');
+  return raw === null ? '' : `&simulate=${encodeURIComponent(raw)}`;
+}
+console.log(simulateQuerySuffix());
+"""
+        cases = [
+            ('simulate=0&days=30', '&simulate=0'),
+            ('simulate=false&days=30', '&simulate=false'),
+            ('simulate=&days=30', '&simulate='),
+            ('demo=0&days=30', '&simulate=0'),
+            ('simulate=true&days=30', '&simulate=true'),
+            ('days=30', ''),
+        ]
+        node = shutil.which('node') or shutil.which('nodejs')
+        if not node:
+            candidate = '/home/ubuntu/.local/bin/node'
+            if Path(candidate).exists():
+                node = candidate
+        if node:
+            for query, expected in cases:
+                result = subprocess.run(
+                    [node, '-e', script, query],
+                    capture_output=True, text=True, check=True,
+                )
+                self.assertEqual(result.stdout.strip(), expected, query)
+        else:
+            self.skipTest('node not available for source-level request emission assertion')
+
     def test_simulated_mode_returns_synthetic_dashboard_data(self):
         overview = self.client.get('/api/overview?simulate=1&days=31')
         self.assertEqual(overview.status_code, 200)
@@ -2291,6 +2346,21 @@ new vm.Script(helpers + test).runInThisContext();
             self.assertEqual(overview.status_code, 200, value)
             payload = overview.get_json()
             self.assertNotEqual(payload.get('source_path'), 'simulated multi-source dataset', value)
+
+    def test_explicit_false_simulate_query_overrides_env_default(self):
+        with mock.patch.dict('os.environ', {'DASHBOARD_SIMULATE': '1'}):
+            overview = self.client.get('/api/overview?simulate=0&days=30')
+            self.assertEqual(overview.status_code, 200)
+            payload = overview.get_json()
+            self.assertNotEqual(payload.get('source_path'), 'simulated multi-source dataset')
+
+            # Explicit empty value also overrides env default (query-over-env precedence).
+            overview_empty = self.client.get('/api/overview?simulate=&days=30')
+            self.assertEqual(overview_empty.status_code, 200)
+            self.assertNotEqual(
+                overview_empty.get_json().get('source_path'),
+                'simulated multi-source dataset',
+            )
 
     def test_invalid_simulate_value_returns_explicit_error(self):
         response = self.client.get('/api/overview?simulate=maybe&days=30')
