@@ -728,7 +728,16 @@ def index():
 
 @app.route("/settings")
 def settings():
-    return render_template("settings.html")
+    sources = dashboard_config.current_tool_sources()
+    return render_template(
+        "settings.html",
+        sources=sources,
+        opencode_db_path=dashboard_config.display_path(dashboard_config.DB_PATH),
+        opencode_env="OPENCODE_DB_PATH",
+        codex_env="(uses CODEX_STATE_PATH default; no env override)",
+        hermes_env="(uses HERMES_STATE_PATH default; no env override)",
+        cursor_env="DASHBOARD_CURSOR_STATE_PATH",
+    )
 
 
 @app.route("/favicon.ico")

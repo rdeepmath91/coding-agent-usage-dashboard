@@ -5,7 +5,16 @@ import os
 import sqlite3
 import sys
 
-DB_PATH = os.path.expanduser("~/.local/share/opencode/opencode.db")
+
+def _env_path(name: str, default: str) -> str:
+    """Return a user-expanded path from an env var, falling back to default."""
+    value = os.environ.get(name)
+    if value:
+        return os.path.expanduser(value)
+    return os.path.expanduser(default)
+
+
+DB_PATH = _env_path("OPENCODE_DB_PATH", "~/.local/share/opencode/opencode.db")
 CODEX_STATE_PATH = os.path.expanduser("~/.codex/state_5.sqlite")
 CODEX_SESSIONS_DIR = os.path.expanduser("~/.codex/sessions")
 CODEX_SOURCE_PATH = CODEX_STATE_PATH

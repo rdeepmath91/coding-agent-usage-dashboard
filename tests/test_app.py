@@ -1820,11 +1820,52 @@ class DashboardApiTests(unittest.TestCase):
         html = response.get_data(as_text=True)
         self.assertIn('Overview Total Tokens include session tokens plus cache read/write', html)
         self.assertIn('table/session totals use session-token semantics when labeled', html)
-        self.assertIn('Codex CLI becomes active when', html)
-        self.assertIn('Hermes becomes active when', html)
+        self.assertIn('OpenCode is always supported', html)
+        self.assertIn('Codex CLI becomes active when its local state is present', html)
+        self.assertIn('Hermes becomes active when its local state is present', html)
         self.assertNotIn('OpenCode is the active source today', html)
         self.assertIn('Cost is an API-equivalent estimate from matched provider pricing when available', html)
         self.assertIn('not necessarily actual subscription billing', html)
+
+    def test_settings_page_shows_configured_source_paths_and_supported_env_overrides(self):
+        response = self.client.get('/settings')
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        # shows actual configured OpenCode path (test DB), not a hardcoded default
+        self.assertIn(display_like_app(self.db_path), html)
+        self.assertIn('OPENCODE_DB_PATH', html)
+        self.assertIn('DASHBOARD_CURSOR_STATE_PATH', html)
+        # no misleading hardcoded-only path claim
+        self.assertNotIn('~/.local/share/opencode/opencode.db</div>', html)
+        # shows source labels/statuses from config
+        self.assertIn('Configured Source Paths', html)
+        self.assertIn('OpenCode', html)
+        self.assertIn('Codex CLI', html)
+        self.assertIn('Hermes', html)
+        self.assertIn('Cursor', html)
+
+    def test_opencode_db_path_env_override_is_respected(self):
+        import importlib
+        import os
+        from dashboard import config as cfg
+        old_env = os.environ.get('OPENCODE_DB_PATH')
+        old_db_path = cfg.DB_PATH
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                custom = os.path.join(td, 'custom-opencode.db')
+                os.environ['OPENCODE_DB_PATH'] = custom
+                importlib.reload(cfg)
+                self.assertEqual(cfg.DB_PATH, custom)
+                # current_tool_sources reflects the overridden path
+                sources = {s['id']: s for s in cfg.current_tool_sources()}
+                self.assertEqual(sources['opencode']['source_path'], cfg.display_path(custom))
+        finally:
+            if old_env is None:
+                os.environ.pop('OPENCODE_DB_PATH', None)
+            else:
+                os.environ['OPENCODE_DB_PATH'] = old_env
+            # restore the module-level DB_PATH the test suite configured
+            cfg.DB_PATH = old_db_path
 
     def test_overview_page_includes_clickable_metric_tooltips(self):
         response = self.client.get('/')
