@@ -541,35 +541,22 @@ def load_dashboard_snapshot(
         # budget, but other sources should also fail safe.
         waited = inflight["event"].wait(timeout=30)
         with _SNAPSHOT_LOCK:
+            shared_result = inflight.get("result")
+            shared_error = inflight.get("error")
             cached = _SNAPSHOT_CACHE.get(key)
             if cached is not None:
                 _SNAPSHOT_CACHE.move_to_end(key)
-                return cached
-            shared_result = inflight.get("result")
-            shared_error = inflight.get("error")
         if shared_result is not None:
             return shared_result
         if shared_error is not None:
             raise RuntimeError(shared_error)
+        if cached is not None:
+            return cached
         if not waited:
             logger.warning("Snapshot build still in flight after wait timeout (days=%s)", days)
             raise SnapshotBuildTimeoutError("Dashboard snapshot build timed out; retry shortly.")
-        # Builder finished without publishing a result/cache entry; retry as builder.
-        with _SNAPSHOT_LOCK:
-            current = _SNAPSHOT_IN_FLIGHT.get(key)
-            if current is inflight:
-                _SNAPSHOT_IN_FLIGHT.pop(key, None)
-            current = _SNAPSHOT_IN_FLIGHT.get(key)
-            if current is None:
-                inflight = {"event": threading.Event(), "result": None, "error": None}
-                _SNAPSHOT_IN_FLIGHT[key] = inflight
-                builder = True
-            else:
-                inflight = current
-                builder = False
-        if not builder:
-            # Another builder already took over; wait for it on next loop iteration.
-            return load_dashboard_snapshot(days, start_ms, end_ms)
+        # Builder finished without publishing an outcome; do not restart the wait budget.
+        raise SnapshotBuildTimeoutError("Dashboard snapshot build ended without a result; retry shortly.")
 
     try:
         snapshot = _build_snapshot(days, start_ms, end_ms)
@@ -589,9 +576,9 @@ def load_dashboard_snapshot(
             _SNAPSHOT_CACHE.move_to_end(key)
             while len(_SNAPSHOT_CACHE) > SNAPSHOT_CACHE_LIMIT:
                 _SNAPSHOT_CACHE.popitem(last=False)
-        else:
-            # Share partial result with existing waiters only; do not durably cache.
-            inflight["result"] = snapshot
+        # Publish the outcome for existing waiters so they receive the exact
+        # completed snapshot even if the durable cache is evicted or absent.
+        inflight["result"] = snapshot
         current = _SNAPSHOT_IN_FLIGHT.get(key)
         if current is inflight:
             current["event"].set()

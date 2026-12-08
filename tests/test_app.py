@@ -989,6 +989,62 @@ class DashboardApiTests(unittest.TestCase):
         self.assertTrue(all((r.get("codex_status") or {}).get("partial") for r in results))
         self.assertEqual(calls["n"], 1)
 
+    def test_snapshot_follower_receives_original_complete_result_after_cache_eviction(self):
+        started = threading.Event()
+        release = threading.Event()
+        build_calls = {"count": 0}
+
+        def slow_complete_build(days, start_ms, end_ms):
+            build_calls["count"] += 1
+            started.set()
+            release.wait(timeout=2)
+            return {
+                "days": days,
+                "codex_records": [{"session_id": "c1"}],
+                "codex_overview": {"total_sessions": 1, "total_input": 5, "total_output": 5, "total_tokens": 10, "cache_read": 0, "cache_write": 0, "first_session": "2026-05-30", "last_session": "2026-05-30"},
+                "codex_models": [],
+                "codex_status": {"status": "ok", "status_label": "Active source", "reason": None, "partial": False},
+                "opencode": {"overview": {"total_sessions": 1, "total_input": 10, "total_output": 20, "total_tokens": 30, "session_tokens": 30, "cache_read": 0, "cache_write": 0, "cache_total": 0, "first_session": "2026-05-30", "last_session": "2026-05-30"}, "models": [], "daily_records": [], "history": []},
+                "hermes_records": [], "hermes_overview": None, "hermes_models": [],
+                "cursor_records": [], "cursor_overview": None, "cursor_models": [],
+            }
+
+        original_wait = threading.Event.wait
+        results = []
+        errors = []
+
+        def follower_wait(self, timeout=None):
+            result = original_wait(self, timeout)
+            if timeout == 30:
+                # Simulate cache pressure evicting the completed snapshot before waiter consumes it.
+                with dashboard_snapshot._SNAPSHOT_LOCK:
+                    dashboard_snapshot._SNAPSHOT_CACHE.clear()
+            return result
+
+        def worker():
+            try:
+                results.append(dashboard_snapshot.load_dashboard_snapshot(30, None, None))
+            except Exception as exc:
+                errors.append(exc)
+
+        with mock.patch.object(dashboard_snapshot, "_snapshot_key", return_value=("evict-key-30",)):
+            with mock.patch.object(dashboard_snapshot, "_build_snapshot", side_effect=slow_complete_build):
+                with mock.patch("dashboard.snapshot.threading.Event.wait", new=follower_wait):
+                    builder = threading.Thread(target=worker)
+                    builder.start()
+                    self.assertTrue(started.wait(timeout=1))
+                    follower = threading.Thread(target=worker)
+                    follower.start()
+                    time.sleep(0.05)
+                    release.set()
+                    builder.join(timeout=2)
+                    follower.join(timeout=2)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(build_calls["count"], 1)
+        self.assertEqual(len(results), 2)
+        self.assertTrue(all((r.get("codex_overview") or {}).get("total_sessions") == 1 for r in results))
+
     def test_overview_partial_builder_serves_followers_and_recovers(self):
         dashboard_snapshot.clear_dashboard_snapshot_cache()
         started = threading.Event()
