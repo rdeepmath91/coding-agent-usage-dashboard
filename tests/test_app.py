@@ -930,7 +930,7 @@ class DashboardApiTests(unittest.TestCase):
         key = dashboard_snapshot._snapshot_key(30, None, None)
         held = threading.Event()
         with dashboard_snapshot._SNAPSHOT_LOCK:
-            dashboard_snapshot._SNAPSHOT_IN_FLIGHT[key] = held
+            dashboard_snapshot._SNAPSHOT_IN_FLIGHT[key] = {"event": held, "result": None, "error": None}
 
         real_wait = threading.Event.wait
 
@@ -939,11 +939,148 @@ class DashboardApiTests(unittest.TestCase):
 
         try:
             with mock.patch.object(threading.Event, "wait", autospec=True, side_effect=fast_wait):
-                with self.assertRaises(RuntimeError):
+                with self.assertRaises(dashboard_snapshot.SnapshotBuildTimeoutError):
                     dashboard_snapshot.load_dashboard_snapshot(30)
         finally:
             with dashboard_snapshot._SNAPSHOT_LOCK:
                 dashboard_snapshot._SNAPSHOT_IN_FLIGHT.pop(key, None)
+
+    def test_snapshot_partial_builder_shares_result_with_followers(self):
+        dashboard_snapshot.clear_dashboard_snapshot_cache()
+        started = threading.Event()
+        release = threading.Event()
+        calls = {"n": 0}
+
+        def slow_build(*args, **kwargs):
+            calls["n"] += 1
+            started.set()
+            release.wait(timeout=2)
+            return {
+                "days": 30,
+                "codex_records": [], "codex_overview": None, "codex_models": [],
+                "codex_status": {"status": "degraded", "status_label": "Degraded", "reason": "Codex timed out while reading local rollout data.", "partial": True},
+                "opencode": {"overview": {"total_sessions": 1, "total_input": 10, "total_output": 20, "total_tokens": 30, "session_tokens": 30, "cache_read": 0, "cache_write": 0, "cache_total": 0, "first_session": "2026-05-30", "last_session": "2026-05-30"}, "models": [], "daily_records": [], "history": []},
+                "hermes_records": [], "hermes_overview": None, "hermes_models": [],
+                "cursor_records": [], "cursor_overview": None, "cursor_models": [],
+            }
+
+        results = []
+        errors = []
+        def worker():
+            try:
+                results.append(dashboard_snapshot.load_dashboard_snapshot(30))
+            except Exception as exc:
+                errors.append(exc)
+
+        with mock.patch.object(dashboard_snapshot, "_snapshot_key", return_value=("fixed-key-30",)):
+            with mock.patch.object(dashboard_snapshot, "_build_snapshot", side_effect=slow_build):
+                t1 = threading.Thread(target=worker)
+                t1.start()
+                self.assertTrue(started.wait(timeout=1))
+                t2 = threading.Thread(target=worker)
+                t3 = threading.Thread(target=worker)
+                t2.start(); t3.start()
+                time.sleep(0.05)
+                release.set()
+                t1.join(timeout=2); t2.join(timeout=2); t3.join(timeout=2)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 3)
+        self.assertTrue(all((r.get("codex_status") or {}).get("partial") for r in results))
+        self.assertEqual(calls["n"], 1)
+
+    def test_overview_partial_builder_serves_followers_and_recovers(self):
+        dashboard_snapshot.clear_dashboard_snapshot_cache()
+        started = threading.Event()
+        release = threading.Event()
+        calls = {"n": 0}
+
+        def build(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                started.set()
+                release.wait(timeout=2)
+                return {
+                    "days": 30,
+                    "codex_records": [], "codex_overview": None, "codex_models": [],
+                    "codex_status": {"status": "degraded", "status_label": "Degraded", "reason": "Codex timed out while reading local rollout data.", "partial": True},
+                    "opencode": {"overview": {"total_sessions": 1, "total_input": 10, "total_output": 20, "total_tokens": 30, "session_tokens": 30, "cache_read": 0, "cache_write": 0, "cache_total": 0, "first_session": "2026-05-30", "last_session": "2026-05-30"}, "models": [], "daily_records": [], "history": []},
+                    "hermes_records": [], "hermes_overview": None, "hermes_models": [],
+                    "cursor_records": [], "cursor_overview": None, "cursor_models": [],
+                }
+            return {
+                "days": 30,
+                "codex_records": [{"session_id": "c1"}], "codex_overview": {"total_sessions": 1, "total_input": 5, "total_output": 5, "total_tokens": 10, "cache_read": 0, "cache_write": 0, "first_session": "2026-05-30", "last_session": "2026-05-30"}, "codex_models": [],
+                "codex_status": {"status": "ok", "status_label": "Active source", "reason": None, "partial": False},
+                "opencode": {"overview": {"total_sessions": 1, "total_input": 10, "total_output": 20, "total_tokens": 30, "session_tokens": 30, "cache_read": 0, "cache_write": 0, "cache_total": 0, "first_session": "2026-05-30", "last_session": "2026-05-30"}, "models": [], "daily_records": [], "history": []},
+                "hermes_records": [], "hermes_overview": None, "hermes_models": [],
+                "cursor_records": [], "cursor_overview": None, "cursor_models": [],
+            }
+
+        responses = []
+        errors = []
+
+        def worker():
+            try:
+                client = dashboard_app.app.test_client()
+                responses.append(client.get('/api/overview?days=30'))
+            except Exception as exc:
+                errors.append(exc)
+
+        with mock.patch.object(dashboard_snapshot, "_snapshot_key", return_value=("fixed-key-30",)):
+            with mock.patch.object(dashboard_snapshot, "_build_snapshot", side_effect=build):
+                t1 = threading.Thread(target=worker)
+                t1.start()
+                self.assertTrue(started.wait(timeout=1))
+                t2 = threading.Thread(target=worker)
+                t3 = threading.Thread(target=worker)
+                t2.start(); t3.start()
+                time.sleep(0.05)
+                release.set()
+                t1.join(timeout=2); t2.join(timeout=2); t3.join(timeout=2)
+
+                self.assertEqual(errors, [])
+                self.assertEqual(len(responses), 3)
+                payloads = [r.get_json() for r in responses]
+                self.assertTrue(all(r.status_code == 200 for r in responses))
+                self.assertTrue(all(p.get('partial') is True for p in payloads))
+                self.assertTrue(all('timed out' in (p.get('source_warning') or '').lower() for p in payloads))
+
+                # Fresh request after partial build should recover (partial not cached).
+                r4 = self.client.get('/api/overview?days=30')
+                self.assertEqual(r4.status_code, 200)
+                p4 = r4.get_json()
+                self.assertNotEqual(p4.get('partial'), True)
+                codex = {s['id']: s for s in p4.get('tool_sources', [])}.get('codex', {})
+                self.assertNotIn('timed out', (codex.get('metrics_note') or '').lower())
+                self.assertEqual(codex.get('sessions'), 1)
+                self.assertEqual(p4.get('total_sessions'), 2)
+
+        self.assertEqual(calls["n"], 2)
+
+    def test_overview_snapshot_wait_timeout_returns_retryable_503(self):
+        dashboard_snapshot.clear_dashboard_snapshot_cache()
+        key = dashboard_snapshot._snapshot_key(30, None, None)
+        held = threading.Event()
+        with dashboard_snapshot._SNAPSHOT_LOCK:
+            dashboard_snapshot._SNAPSHOT_IN_FLIGHT[key] = {"event": held, "result": None, "error": None}
+
+        real_wait = threading.Event.wait
+
+        def fast_wait(self, timeout=None):
+            return real_wait(self, 0.01)
+
+        try:
+            with mock.patch.object(threading.Event, "wait", autospec=True, side_effect=fast_wait):
+                response = self.client.get('/api/overview?days=30')
+        finally:
+            with dashboard_snapshot._SNAPSHOT_LOCK:
+                dashboard_snapshot._SNAPSHOT_IN_FLIGHT.pop(key, None)
+
+        self.assertEqual(response.status_code, 503)
+        payload = response.get_json()
+        self.assertTrue(payload.get('retryable'))
+        self.assertIn('retry', (payload.get('error') or '').lower())
 
     def test_dashboard_snapshot_refreshes_relative_ranges_when_time_bucket_changes(self):
         dashboard_snapshot.clear_dashboard_snapshot_cache()

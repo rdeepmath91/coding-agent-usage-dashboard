@@ -36,8 +36,13 @@ SNAPSHOT_CACHE_LIMIT = 8
 SNAPSHOT_RELATIVE_RANGE_TTL_SECONDS = 300
 
 _SNAPSHOT_CACHE: OrderedDict[tuple, dict] = OrderedDict()
-_SNAPSHOT_IN_FLIGHT: dict[tuple, threading.Event] = {}
+_SNAPSHOT_IN_FLIGHT: dict[tuple, dict] = {}
 _SNAPSHOT_LOCK = threading.Lock()
+
+
+class SnapshotBuildTimeoutError(RuntimeError):
+    """Raised when a snapshot build/follower wait exceeds the bounded deadline."""
+
 
 
 def _profile(message: str, start: float) -> None:
@@ -525,7 +530,7 @@ def load_dashboard_snapshot(
             return cached
         inflight = _SNAPSHOT_IN_FLIGHT.get(key)
         if inflight is None:
-            inflight = threading.Event()
+            inflight = {"event": threading.Event(), "result": None, "error": None}
             _SNAPSHOT_IN_FLIGHT[key] = inflight
             builder = True
         else:
@@ -534,34 +539,46 @@ def load_dashboard_snapshot(
     if not builder:
         # Avoid hanging forever if a builder is stuck; the Codex loader has its own
         # budget, but other sources should also fail safe.
-        waited = inflight.wait(timeout=30)
+        waited = inflight["event"].wait(timeout=30)
         with _SNAPSHOT_LOCK:
             cached = _SNAPSHOT_CACHE.get(key)
             if cached is not None:
                 _SNAPSHOT_CACHE.move_to_end(key)
                 return cached
+            shared_result = inflight.get("result")
+            shared_error = inflight.get("error")
+        if shared_result is not None:
+            return shared_result
+        if shared_error is not None:
+            raise RuntimeError(shared_error)
         if not waited:
             logger.warning("Snapshot build still in flight after wait timeout (days=%s)", days)
-            raise RuntimeError("Dashboard snapshot build timed out; retry shortly.")
-        # Builder finished but left no cache (likely failed). Retry as builder.
+            raise SnapshotBuildTimeoutError("Dashboard snapshot build timed out; retry shortly.")
+        # Builder finished without publishing a result/cache entry; retry as builder.
         with _SNAPSHOT_LOCK:
-            inflight = _SNAPSHOT_IN_FLIGHT.get(key)
-            if inflight is None:
-                inflight = threading.Event()
+            current = _SNAPSHOT_IN_FLIGHT.get(key)
+            if current is inflight:
+                _SNAPSHOT_IN_FLIGHT.pop(key, None)
+            current = _SNAPSHOT_IN_FLIGHT.get(key)
+            if current is None:
+                inflight = {"event": threading.Event(), "result": None, "error": None}
                 _SNAPSHOT_IN_FLIGHT[key] = inflight
                 builder = True
             else:
+                inflight = current
                 builder = False
         if not builder:
-            raise RuntimeError("Dashboard snapshot build failed; retry shortly.")
+            # Another builder already took over; wait for it on next loop iteration.
+            return load_dashboard_snapshot(days, start_ms, end_ms)
 
     try:
         snapshot = _build_snapshot(days, start_ms, end_ms)
-    except Exception:
+    except Exception as exc:
         with _SNAPSHOT_LOCK:
-            inflight = _SNAPSHOT_IN_FLIGHT.pop(key, None)
-            if inflight is not None:
-                inflight.set()
+            current = _SNAPSHOT_IN_FLIGHT.pop(key, None)
+            if current is inflight:
+                current["error"] = str(exc) or exc.__class__.__name__
+                current["event"].set()
         raise
 
     with _SNAPSHOT_LOCK:
@@ -572,9 +589,16 @@ def load_dashboard_snapshot(
             _SNAPSHOT_CACHE.move_to_end(key)
             while len(_SNAPSHOT_CACHE) > SNAPSHOT_CACHE_LIMIT:
                 _SNAPSHOT_CACHE.popitem(last=False)
-        inflight = _SNAPSHOT_IN_FLIGHT.pop(key, None)
-        if inflight is not None:
-            inflight.set()
+        else:
+            # Share partial result with existing waiters only; do not durably cache.
+            inflight["result"] = snapshot
+        current = _SNAPSHOT_IN_FLIGHT.get(key)
+        if current is inflight:
+            current["event"].set()
+            _SNAPSHOT_IN_FLIGHT.pop(key, None)
+        else:
+            # A newer builder replaced us; still wake our waiters.
+            inflight["event"].set()
     return snapshot
 
 
