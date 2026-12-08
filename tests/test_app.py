@@ -2721,6 +2721,15 @@ class OpenCodeSchemaCompatibilityTests(unittest.TestCase):
         opencode_rows = [row for row in harnesses if row.get('harness_id') == 'opencode']
         self.assertEqual(opencode_rows, [])
 
+        refresh = self.client.get('/api/refresh')
+        self.assertEqual(refresh.status_code, 200)
+        refresh_payload = refresh.get_json()
+        self.assertEqual(refresh_payload.get('last_updated'), 0)
+        self.assertEqual(refresh_payload.get('status'), 'unavailable')
+        self.assertEqual(refresh_payload.get('status_label'), 'Unsupported schema')
+        self.assertIn('session_v2', refresh_payload.get('reason', ''))
+        self.assertIn('not verified', refresh_payload.get('reason', ''))
+
 
 
 if __name__ == '__main__':
