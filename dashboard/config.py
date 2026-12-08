@@ -256,7 +256,7 @@ def current_tool_sources() -> list[dict]:
                     "status": schema["status"],
                     "status_label": schema["status_label"],
                     "source_type": "SQLite database",
-                    "metrics_note": schema["reason"],
+                    "metrics_note": schema.get("reason"),
                 })
         elif item["id"] == "codex" and codex_source_available():
             item.update({

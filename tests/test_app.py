@@ -1867,6 +1867,22 @@ class DashboardApiTests(unittest.TestCase):
             # restore the module-level DB_PATH the test suite configured
             cfg.DB_PATH = old_db_path
 
+    def test_settings_page_shows_unavailable_status_for_missing_opencode_db(self):
+        missing = Path(self.tmpdir.name) / "missing-opencode.db"
+        original = dashboard_config.DB_PATH
+        try:
+            dashboard_config.DB_PATH = str(missing)
+            response = self.client.get('/settings')
+            self.assertEqual(response.status_code, 200)
+            html = response.get_data(as_text=True)
+            self.assertIn(display_like_app(missing), html)
+            self.assertIn('No local DB', html)
+            # OpenCode row must not be labeled Active when DB is missing
+            # (other sources remain Planned adapter in this fixture)
+            self.assertNotIn('Active source', html)
+        finally:
+            dashboard_config.DB_PATH = original
+
     def test_overview_page_includes_clickable_metric_tooltips(self):
         response = self.client.get('/')
         self.assertEqual(response.status_code, 200)
