@@ -59,15 +59,26 @@
 <h1>Settings</h1>
 
 <div class="card">
-  <h2>Database Location</h2>
-  <div class="path">~/.local/share/opencode/opencode.db</div>
-  <p style="margin-top:8px;">Read directly from local coding-agent usage sources. OpenCode is always supported, Codex CLI becomes active when <code>~/.codex/state_5.sqlite</code> is present, Hermes becomes active when <code>~/.hermes/state.db</code> is present, and Cursor IDE Composer becomes active when local global storage has composer token rows. Cursor defaults to <code>~/.config/Cursor/User/globalStorage/state.vscdb</code> on Linux and <code>~/Library/Application Support/Cursor/User/globalStorage/state.vscdb</code> on macOS; set <code>DASHBOARD_CURSOR_STATE_PATH</code> for custom locations. The dashboard uses read-only connections and does not modify source data.</p>
+  <h2>Configured Source Paths</h2>
+  {% for source in sources %}
+  <p style="margin-top:{{ '0' if loop.first else '10px' }}; font-size:13px; color: var(--text-secondary);">
+    <strong style="color:var(--text-primary);">{{ source.label }}</strong>
+    <span style="color: var(--text-tertiary);">· {{ source.status_label }}</span>
+  </p>
+  <div class="path">{{ source.source_path }}</div>
+  {% endfor %}
+  <p style="margin-top:10px;">Read directly from local coding-agent usage sources. OpenCode is always supported, Codex CLI becomes active when its local state is present, Hermes becomes active when its local state is present, and Cursor IDE Composer becomes active when local global storage has composer token rows. The dashboard uses read-only connections and does not modify source data.</p>
 </div>
 
 <div class="card">
-  <h2>Environment Variable</h2>
-  <div class="path">OPENCODE_DB_PATH</div>
-  <p style="margin-top:8px;">Set this to override the OpenCode database path if yours is stored elsewhere.</p>
+  <h2>Environment Variables</h2>
+  <p style="margin-bottom:8px;">Supported path overrides (set before starting the dashboard):</p>
+  <p style="margin-top:0; font-size:13px; color: var(--text-secondary);"><strong style="color:var(--text-primary);">OpenCode</strong></p>
+  <div class="path">{{ opencode_env }}</div>
+  <p style="margin-top:6px; margin-bottom:10px;">Overrides the OpenCode SQLite database path. Current configured path: <code>{{ opencode_db_path }}</code>.</p>
+  <p style="margin-top:0; font-size:13px; color: var(--text-secondary);"><strong style="color:var(--text-primary);">Cursor</strong></p>
+  <div class="path">{{ cursor_env }}</div>
+  <p style="margin-top:6px;">Overrides the Cursor global-storage state DB path. Other sources currently use their default local paths.</p>
 </div>
 
 <div class="card">
