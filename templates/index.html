@@ -1707,9 +1707,8 @@ function rangeQuery() {
 }
 
 function simulateQuerySuffix() {
-  return pageSearch.get('simulate') === '1' || pageSearch.get('demo') === '1'
-    ? '&simulate=1'
-    : '';
+  const raw = pageSearch.has('simulate') ? pageSearch.get('simulate') : pageSearch.get('demo');
+  return raw === null ? '' : `&simulate=${encodeURIComponent(raw)}`;
 }
 
 function setRangeButtonState(activeButton = null) {
@@ -1945,9 +1944,16 @@ async function loadAll(refreshId = rangeRefreshId, query = rangeQuery()) {
 async function loadOverview(refreshId = rangeRefreshId, query = rangeQuery()) {
   try {
     const r = await fetch(`/api/overview?${query}${simulateQuerySuffix()}`);
-    const d = await r.json();
+    const d = await r.json().catch(() => ({}));
     if (!isCurrentRangeRefresh(refreshId)) return;
+    if (!r.ok) {
+      const message = (d && typeof d.error === 'string' && d.error) ? d.error : `Request failed (${r.status})`;
+      setRangeError(message);
+      document.getElementById('db-path-display').textContent = `Error: ${message}`;
+      return;
+    }
     currentOverview = d;
+    setRangeError('');
 
     const sessionTokens = Number(d.session_tokens ?? ((d.non_cache_input || 0) + (d.total_output || 0)));
     const nonCacheInput = Number(d.non_cache_input ?? d.total_input ?? 0);
@@ -1996,9 +2002,18 @@ async function loadOverview(refreshId = rangeRefreshId, query = rangeQuery()) {
 async function loadModels(refreshId = rangeRefreshId, query = rangeQuery()) {
   try {
     const r = await fetch(`/api/models?${query}${simulateQuerySuffix()}`);
-    const models = await r.json();
+    const payload = await r.json().catch(() => []);
     if (!isCurrentRangeRefresh(refreshId)) return;
-    currentModels = Array.isArray(models) ? models : [];
+    if (!r.ok) {
+      const message = (payload && typeof payload.error === 'string' && payload.error) ? payload.error : `Request failed (${r.status})`;
+      setRangeError(message);
+      currentModels = [];
+      updateCostCard(currentModels);
+      renderModelTable(currentModels);
+      renderUsageSummary();
+      return;
+    }
+    currentModels = Array.isArray(payload) ? payload : [];
     updateCostCard(currentModels);
     renderModelTable(currentModels);
     renderUsageSummary();
