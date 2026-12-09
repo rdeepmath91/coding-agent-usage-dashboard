@@ -749,7 +749,11 @@
     border-bottom: 1px solid var(--border);
     color: var(--text-secondary);
     font-variant-numeric: tabular-nums;
+    vertical-align: top;
   }
+  .data-table .date-cell,
+  .data-table .tool-cell { white-space: nowrap; }
+  .data-table .title-cell { min-width: 220px; }
   .data-table tr:hover td { background: var(--bg-tertiary); }
   .data-table tr.model-filter-row.active td {
     background: rgb(33 150 243 / 0.1);
@@ -979,8 +983,12 @@
     .tool-source-grid { grid-template-columns: 1fr; }
     .data-table { min-width: 760px; }
     .data-table th,
-    .data-table td { white-space: normal; overflow-wrap: anywhere; }
-    .data-table .num { white-space: nowrap; }
+    .data-table td { white-space: normal; overflow-wrap: break-word; }
+    .data-table .num,
+    .data-table .date-cell,
+    .data-table .tool-cell { white-space: nowrap; overflow-wrap: normal; word-break: normal; }
+    .data-table .model-cell { min-width: 12rem; overflow-wrap: anywhere; }
+    .data-table .title-cell { min-width: 220px; overflow-wrap: break-word; }
   }
 </style>
 </head>
@@ -1147,7 +1155,7 @@
           <thead>
             <tr>
               <th>Tool</th>
-              <th>Date</th>
+              <th class="date-cell">Date</th>
               <th>Model</th>
               <th>Title</th>
               <th class="num" title="Non-cache input + output">Tokens</th>
@@ -2089,6 +2097,7 @@ function renderModelTable(models = currentModels) {
     row.classList.toggle('active', selectedChartModelId === m.chart_model_id);
 
     const toolCell = document.createElement('td');
+    toolCell.className = 'tool-cell';
     toolCell.appendChild(createToolPill({
       tool: m.tool,
       toolColor: m.tool_color,
@@ -2537,6 +2546,7 @@ async function loadHistory(refreshId = rangeRefreshId, query = rangeQuery()) {
       const row = document.createElement('tr');
 
       const toolCell = document.createElement('td');
+      toolCell.className = 'tool-cell';
       toolCell.appendChild(createToolPill({
         tool: s.tool,
         toolColor: s.tool_color,
@@ -2544,6 +2554,7 @@ async function loadHistory(refreshId = rangeRefreshId, query = rangeQuery()) {
       }));
 
       const createdCell = document.createElement('td');
+      createdCell.className = 'date-cell';
       createdCell.style.fontFamily = 'var(--font-mono)';
       createdCell.style.fontSize = '12px';
       createdCell.textContent = s.created || '—';
@@ -2554,6 +2565,7 @@ async function loadHistory(refreshId = rangeRefreshId, query = rangeQuery()) {
       modelCell.textContent = s.model || 'Unknown';
 
       const titleCell = document.createElement('td');
+      titleCell.className = 'title-cell';
       titleCell.style.maxWidth = '350px';
       titleCell.style.overflow = 'hidden';
       titleCell.style.textOverflow = 'ellipsis';
