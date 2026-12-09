@@ -169,6 +169,7 @@ def opencode_source_status(db_path: str | None = None) -> dict:
         }
     try:
         try:
+            conn.execute("PRAGMA query_only=ON")
             table_rows = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'"
             ).fetchall()
@@ -181,12 +182,21 @@ def opencode_source_status(db_path: str | None = None) -> dict:
         tables = {row[0] for row in table_rows}
         missing = [name for name in ("session", "message") if name not in tables]
         if missing:
-            observed = ", ".join(sorted(name for name in ("session_v2", "session_message") if name in tables))
+            observed_v2 = {"session_v2", "session_message"} & tables
             reason = (
                 "OpenCode database schema is incompatible with this dashboard adapter "
                 f"(missing required table(s): {', '.join(missing)})."
             )
-            if observed:
+            if observed_v2 == {"session_v2", "session_message"}:
+                reason = (
+                    "OpenCode v2 tables (session_v2 and session_message) are present, but this "
+                    "schema is incompatible with this dashboard adapter because no verified "
+                    "v2 mapping exists for session selection and message counting, timestamps "
+                    "and date filtering, model/provider fields, or token/cache totals; source "
+                    "remains unavailable and totals are not guessed."
+                )
+            elif observed_v2:
+                observed = ", ".join(sorted(observed_v2))
                 reason += (
                     f" Observed {observed} table(s), but their field semantics are not verified "
                     "for this adapter; totals are not guessed."
