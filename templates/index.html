@@ -1190,6 +1190,7 @@ let currentOverview = null;
 let currentModels = [];
 let currentDaily = null;
 let overviewDailySummary = null;
+let dailyRequestId = 0;
 let currentCostCoverage = null;
 let currentAppVersion = null;
 const FORMATTER = new Intl.NumberFormat('en-US');
@@ -2204,12 +2205,13 @@ function renderModelTable(models = currentModels) {
 }
 
 async function loadDaily(refreshId = rangeRefreshId, query = rangeQuery()) {
+  const requestId = ++dailyRequestId;
   try {
     const selectedModelParam = selectedChartModelId ? `&model_id=${encodeURIComponent(selectedChartModelId)}` : '';
     const selectedToolParam = selectedChartToolId ? `&tool_id=${encodeURIComponent(selectedChartToolId)}` : '';
     const r = await fetch(`/api/daily?${query}&top_n=${currentTopN}${selectedModelParam}${selectedToolParam}${simulateQuerySuffix()}`);
     const data = await r.json().catch(() => null);
-    if (!isCurrentRangeRefresh(refreshId)) return;
+    if (!isCurrentRangeRefresh(refreshId) || requestId !== dailyRequestId) return;
 
     if (!r.ok) {
       const fallback = {
@@ -2263,7 +2265,7 @@ async function loadDaily(refreshId = rangeRefreshId, query = rangeQuery()) {
       ? `Source focus: ${selectedChartToolLabel || selectedChartToolId} · click Clear filter to restore all sources`
       : `Daily volume includes cached input (top ${safeData.top_n} models by effective volume) · ${safeData.other_count || 0} long-tail models grouped as Other`;
   } catch(e) {
-    if (!isCurrentRangeRefresh(refreshId)) return;
+    if (!isCurrentRangeRefresh(refreshId) || requestId !== dailyRequestId) return;
     console.error('daily', e);
     renderChart({ dates: [], models: [], data: {}, top_n: currentTopN, other_count: 0 });
     renderLegend([]);
