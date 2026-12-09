@@ -1010,10 +1010,13 @@ class DashboardApiTests(unittest.TestCase):
             }
 
         original_wait = threading.Event.wait
+        follower_joined = threading.Event()
         results = []
         errors = []
 
         def follower_wait(self, timeout=None):
+            if timeout == 30:
+                follower_joined.set()
             result = original_wait(self, timeout)
             if timeout == 30:
                 # Simulate cache pressure evicting the completed snapshot before waiter consumes it.
@@ -1035,8 +1038,10 @@ class DashboardApiTests(unittest.TestCase):
                     self.assertTrue(started.wait(timeout=1))
                     follower = threading.Thread(target=worker)
                     follower.start()
-                    time.sleep(0.05)
-                    release.set()
+                    try:
+                        self.assertTrue(follower_joined.wait(timeout=1))
+                    finally:
+                        release.set()
                     builder.join(timeout=2)
                     follower.join(timeout=2)
 
