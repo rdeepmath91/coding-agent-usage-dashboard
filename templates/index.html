@@ -1824,26 +1824,14 @@ function beginRangeRefresh() {
 function isCurrentRangeRefresh(refreshId) {
   return refreshId === rangeRefreshId;
 }
-function resetChartFocusState() {
-  selectedChartModelId = null;
-  selectedChartModelLabel = null;
-  selectedChartToolId = null;
-  selectedChartToolLabel = null;
-  hiddenChartModels.clear();
-  overviewDailySummary = null;
-  currentDaily = null;
-}
-
 function loadRange() {
   const refreshId = beginRangeRefresh();
   const query = rangeQuery();
-  resetChartFocusState();
   setStatLoading(true);
   document.getElementById('chart-note').textContent = 'Loading…';
   clearNode(document.getElementById('model-table-body'));
   renderChart({ dates: [], models: [], data: {}, top_n: currentTopN, other_count: 0 });
   renderLegend([]);
-  updateChartFilterUi();
   updateRangeStatus();
   loadAll(refreshId, query).finally(() => {
     if (isCurrentRangeRefresh(refreshId)) setStatLoading(false);
