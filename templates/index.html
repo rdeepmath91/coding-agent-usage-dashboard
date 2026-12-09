@@ -2206,12 +2206,23 @@ function renderModelTable(models = currentModels) {
 
 async function loadDaily(refreshId = rangeRefreshId, query = rangeQuery()) {
   const requestId = ++dailyRequestId;
+  const requestWasUnfiltered = !selectedChartModelId && !selectedChartToolId;
   try {
     const selectedModelParam = selectedChartModelId ? `&model_id=${encodeURIComponent(selectedChartModelId)}` : '';
     const selectedToolParam = selectedChartToolId ? `&tool_id=${encodeURIComponent(selectedChartToolId)}` : '';
     const r = await fetch(`/api/daily?${query}&top_n=${currentTopN}${selectedModelParam}${selectedToolParam}${simulateQuerySuffix()}`);
     const data = await r.json().catch(() => null);
-    if (!isCurrentRangeRefresh(refreshId) || requestId !== dailyRequestId) return;
+    if (!isCurrentRangeRefresh(refreshId)) return;
+    const staleForChart = requestId !== dailyRequestId;
+    // A stale unfiltered response can still provide the range denominator when focus
+    // started mid-refresh (F3). Keep that total independent of chart/focus writes.
+    if (staleForChart) {
+      if (requestWasUnfiltered && r.ok && data && typeof data === 'object' && !data.selected_model_id && !data.selected_tool_id) {
+        overviewDailySummary = computeDailySummary(data);
+        updateChartFilterUi();
+      }
+      return;
+    }
 
     if (!r.ok) {
       const fallback = {
@@ -2248,6 +2259,9 @@ async function loadDaily(refreshId = rangeRefreshId, query = rangeQuery()) {
     syncChartSelection(safeData);
     currentDaily = safeData;
     if (!selectedChartModelId && !selectedChartToolId) {
+      overviewDailySummary = computeDailySummary(safeData);
+    } else if (requestWasUnfiltered && !safeData.selected_model_id && !safeData.selected_tool_id) {
+      // Defensive: an unfiltered response should always refresh the range denominator.
       overviewDailySummary = computeDailySummary(safeData);
     }
     renderChart(safeData);
