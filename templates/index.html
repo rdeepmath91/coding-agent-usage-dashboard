@@ -1190,6 +1190,7 @@ let currentOverview = null;
 let currentModels = [];
 let currentDaily = null;
 let overviewDailySummary = null;
+let dailyRequestId = 0;
 let currentCostCoverage = null;
 let currentAppVersion = null;
 const FORMATTER = new Intl.NumberFormat('en-US');
@@ -1714,6 +1715,10 @@ function rangeQuery() {
   return `from=${encodeURIComponent(currentFromDate)}&to=${encodeURIComponent(currentToDate)}`;
 }
 
+function isFocusedChartRequest() {
+  return Boolean(selectedChartModelId || selectedChartToolId);
+}
+
 function simulateQuerySuffix() {
   const raw = pageSearch.has('simulate') ? pageSearch.get('simulate') : pageSearch.get('demo');
   return raw === null ? '' : `&simulate=${encodeURIComponent(raw)}`;
@@ -1824,18 +1829,42 @@ function beginRangeRefresh() {
 function isCurrentRangeRefresh(refreshId) {
   return refreshId === rangeRefreshId;
 }
+async function loadOverviewDailySummary(refreshId = rangeRefreshId, query = rangeQuery()) {
+  try {
+    const r = await fetch(`/api/daily?${query}&top_n=${currentTopN}${simulateQuerySuffix()}`);
+    const data = await r.json().catch(() => null);
+    if (!isCurrentRangeRefresh(refreshId)) return;
+    if (!r.ok || !data || typeof data !== 'object' || data.error) return;
+    overviewDailySummary = computeDailySummary(data);
+    updateChartFilterUi();
+  } catch (e) {
+    console.error('overview daily summary', e);
+  }
+}
+
 function loadRange() {
   const refreshId = beginRangeRefresh();
   const query = rangeQuery();
+  // Range changes keep focus selection, but drop stale range-scoped data so
+  // focused labels cannot mix old-range peak/share/denominators with the new range.
+  currentDaily = null;
+  overviewDailySummary = null;
+  currentOverview = null;
+  currentModels = [];
   setStatLoading(true);
   document.getElementById('chart-note').textContent = 'Loading…';
   clearNode(document.getElementById('model-table-body'));
   renderChart({ dates: [], models: [], data: {}, top_n: currentTopN, other_count: 0 });
   renderLegend([]);
+  updateChartFilterUi();
+  renderUsageSummary();
   updateRangeStatus();
   loadAll(refreshId, query).finally(() => {
     if (isCurrentRangeRefresh(refreshId)) setStatLoading(false);
   });
+  if (isFocusedChartRequest()) {
+    loadOverviewDailySummary(refreshId, query);
+  }
 }
 
 function applyDaysRange(days, button) {
@@ -2002,6 +2031,7 @@ async function loadOverview(refreshId = rangeRefreshId, query = rangeQuery()) {
     document.getElementById('tool-sources-subtitle').textContent = `Use Focus chart to inspect a source. Totals currently come from ${sourceLabel}.`;
     renderToolSources(d.tool_sources || []);
     renderUsageSummary();
+    updateChartFilterUi();
   } catch(e) {
     console.error('overview', e);
   }
@@ -2025,6 +2055,7 @@ async function loadModels(refreshId = rangeRefreshId, query = rangeQuery()) {
     updateCostCard(currentModels);
     renderModelTable(currentModels);
     renderUsageSummary();
+    updateChartFilterUi();
   } catch(e) {
     console.error('models', e);
   }
@@ -2174,12 +2205,24 @@ function renderModelTable(models = currentModels) {
 }
 
 async function loadDaily(refreshId = rangeRefreshId, query = rangeQuery()) {
+  const requestId = ++dailyRequestId;
+  const requestWasUnfiltered = !selectedChartModelId && !selectedChartToolId;
   try {
     const selectedModelParam = selectedChartModelId ? `&model_id=${encodeURIComponent(selectedChartModelId)}` : '';
     const selectedToolParam = selectedChartToolId ? `&tool_id=${encodeURIComponent(selectedChartToolId)}` : '';
     const r = await fetch(`/api/daily?${query}&top_n=${currentTopN}${selectedModelParam}${selectedToolParam}${simulateQuerySuffix()}`);
     const data = await r.json().catch(() => null);
     if (!isCurrentRangeRefresh(refreshId)) return;
+    const staleForChart = requestId !== dailyRequestId;
+    // A stale unfiltered response can still provide the range denominator when focus
+    // started mid-refresh (F3). Keep that total independent of chart/focus writes.
+    if (staleForChart) {
+      if (requestWasUnfiltered && r.ok && data && typeof data === 'object' && !data.selected_model_id && !data.selected_tool_id) {
+        overviewDailySummary = computeDailySummary(data);
+        updateChartFilterUi();
+      }
+      return;
+    }
 
     if (!r.ok) {
       const fallback = {
@@ -2217,6 +2260,9 @@ async function loadDaily(refreshId = rangeRefreshId, query = rangeQuery()) {
     currentDaily = safeData;
     if (!selectedChartModelId && !selectedChartToolId) {
       overviewDailySummary = computeDailySummary(safeData);
+    } else if (requestWasUnfiltered && !safeData.selected_model_id && !safeData.selected_tool_id) {
+      // Defensive: an unfiltered response should always refresh the range denominator.
+      overviewDailySummary = computeDailySummary(safeData);
     }
     renderChart(safeData);
     renderLegend(safeData.models);
@@ -2233,7 +2279,7 @@ async function loadDaily(refreshId = rangeRefreshId, query = rangeQuery()) {
       ? `Source focus: ${selectedChartToolLabel || selectedChartToolId} · click Clear filter to restore all sources`
       : `Daily volume includes cached input (top ${safeData.top_n} models by effective volume) · ${safeData.other_count || 0} long-tail models grouped as Other`;
   } catch(e) {
-    if (!isCurrentRangeRefresh(refreshId)) return;
+    if (!isCurrentRangeRefresh(refreshId) || requestId !== dailyRequestId) return;
     console.error('daily', e);
     renderChart({ dates: [], models: [], data: {}, top_n: currentTopN, other_count: 0 });
     renderLegend([]);
@@ -2253,13 +2299,16 @@ function updateChartFilterUi() {
   label.textContent = focusLabel;
   if (selectedChartModelId || selectedChartToolId) {
     const dailySummary = computeDailySummary(currentDaily);
+    const hasDailySummary = Boolean(currentDaily);
     const denominator = selectedChartModelId
-      ? (overviewDailySummary?.total || currentModels.reduce((sum, model) => sum + effectiveTokens(model), 0))
+      ? Number(overviewDailySummary?.total || 0)
       : Number(currentOverview?.total_tokens || overviewDailySummary?.total || 0);
-    const share = denominator ? fmtPercent((dailySummary.total / denominator) * 100) : '0%';
+    const share = hasDailySummary && denominator ? fmtPercent((dailySummary.total / denominator) * 100) : '—';
     const focusType = selectedChartModelId ? 'model' : 'source';
     summary.innerHTML = `Focus: <span class="chart-filter-model" id="chart-filter-model">${escapeHtml(focusLabel)}</span> · <span class="usage-number">${escapeHtml(share)}</span> of ${escapeHtml(fmtPeriod())} volume`;
-    detail.innerHTML = `Peak ${escapeHtml(fmtDateLabel(dailySummary.peak.date))} · <span class="usage-number">${escapeHtml(fmtTokens(dailySummary.peak.total))}</span> tokens · Showing chart + table for ${escapeHtml(focusType === 'source' ? focusLabel : 'this model')}`;
+    detail.innerHTML = hasDailySummary
+      ? `Peak ${escapeHtml(fmtDateLabel(dailySummary.peak.date))} · <span class="usage-number">${escapeHtml(fmtTokens(dailySummary.peak.total))}</span> tokens · Showing chart + table for ${escapeHtml(focusType === 'source' ? focusLabel : 'this model')}`
+      : `Refreshing ${escapeHtml(fmtPeriod())} summary…`;
   } else {
     summary.innerHTML = 'Chart focused on <span class="chart-filter-model" id="chart-filter-model">one selection</span>';
     detail.textContent = '';
