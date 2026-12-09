@@ -714,6 +714,22 @@ class DashboardApiTests(unittest.TestCase):
         conn.close()
         dashboard_snapshot.clear_dashboard_snapshot_cache()
 
+    def test_cursor_and_hermes_model_aggregates_expose_session_ids(self):
+        stamp = datetime.datetime(2026, 4, 15, 12, 0)
+        stamp_ms = int(stamp.timestamp() * 1000)
+        self._write_hermes_fixture(started_at=stamp.timestamp(), session_id='hermes-interval')
+        self._write_cursor_fixture(session_id='cursor-interval', timestamp_ms=stamp_ms - 60_000)
+
+        hermes_models = dashboard_sources.aggregate_hermes_models(days=None)
+        self.assertEqual(len(hermes_models), 1)
+        self.assertEqual(hermes_models[0]['sessions'], 1)
+        self.assertEqual(hermes_models[0]['session_ids'], ['hermes-interval'])
+
+        cursor_models = dashboard_sources.aggregate_cursor_models(days=None)
+        self.assertEqual(len(cursor_models), 1)
+        self.assertEqual(cursor_models[0]['sessions'], 1)
+        self.assertEqual(cursor_models[0]['session_ids'], ['cursor-interval'])
+
     def test_codex_hermes_and_cursor_records_accept_explicit_interval(self):
         stamp = datetime.datetime(2026, 4, 15, 12, 0)
         stamp_ms = int(stamp.timestamp() * 1000)

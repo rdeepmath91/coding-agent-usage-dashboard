@@ -181,6 +181,7 @@ def aggregate_hermes_models(days: int | None = 30, *, records: list[dict] | None
             "label": normalize_model(json.dumps({"id": record["model_id"], "providerID": record["provider"]}))["label"],
             "chart_model_id": record["chart_model_id"],
             "sessions": 0,
+            "_session_ids": set(),
             "messages": 0,
             "tokens_input": 0,
             "tokens_output": 0,
@@ -196,6 +197,7 @@ def aggregate_hermes_models(days: int | None = 30, *, records: list[dict] | None
             "unaccounted_tokens_total": 0,
         })
         agg["sessions"] += 1
+        agg["_session_ids"].add(record["session_id"])
         agg["messages"] += record.get("messages") or 0
         agg["tokens_input"] += record.get("tokens_input") or 0
         agg["tokens_output"] += record.get("tokens_output") or 0
@@ -218,6 +220,7 @@ def aggregate_hermes_models(days: int | None = 30, *, records: list[dict] | None
             agg["unaccounted_tokens_total"] += record_tokens_total
     models = sorted(grouped.values(), key=lambda item: item["tokens_effective_total"], reverse=True)
     for item in models:
+        item["session_ids"] = sorted(item.pop("_session_ids"))
         accounted_sessions = item.get("accounted_sessions", 0)
         unaccounted_sessions = item.get("unaccounted_sessions", 0)
         if accounted_sessions and not unaccounted_sessions:

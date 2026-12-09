@@ -305,6 +305,7 @@ def aggregate_cursor_models(days: int | None = 30, *, records: list[dict] | None
         "label": "Model unavailable (Cursor)",
         "chart_model_id": "cursor/model-unavailable",
         "sessions": len({r["session_id"] for r in records}),
+        "session_ids": sorted({r["session_id"] for r in records}),
         "messages": sum(r.get("messages") or 0 for r in records),
         "tokens_input": sum_available(records, "tokens_input"),
         "tokens_output": sum_only_when_complete(records, "tokens_output"),
