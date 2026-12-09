@@ -987,7 +987,7 @@
     .data-table .num,
     .data-table .date-cell,
     .data-table .tool-cell { white-space: nowrap; overflow-wrap: normal; word-break: normal; }
-    .data-table .model-cell { min-width: 180px; overflow-wrap: anywhere; }
+    .data-table .model-cell { min-width: 12rem; overflow-wrap: anywhere; }
     .data-table .title-cell { min-width: 220px; overflow-wrap: break-word; }
   }
 </style>
@@ -1155,7 +1155,7 @@
           <thead>
             <tr>
               <th>Tool</th>
-              <th>Date</th>
+              <th class="date-cell">Date</th>
               <th>Model</th>
               <th>Title</th>
               <th class="num" title="Non-cache input + output">Tokens</th>
