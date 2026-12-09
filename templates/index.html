@@ -1714,6 +1714,10 @@ function rangeQuery() {
   return `from=${encodeURIComponent(currentFromDate)}&to=${encodeURIComponent(currentToDate)}`;
 }
 
+function isFocusedChartRequest() {
+  return Boolean(selectedChartModelId || selectedChartToolId);
+}
+
 function simulateQuerySuffix() {
   const raw = pageSearch.has('simulate') ? pageSearch.get('simulate') : pageSearch.get('demo');
   return raw === null ? '' : `&simulate=${encodeURIComponent(raw)}`;
@@ -1824,6 +1828,19 @@ function beginRangeRefresh() {
 function isCurrentRangeRefresh(refreshId) {
   return refreshId === rangeRefreshId;
 }
+async function loadOverviewDailySummary(refreshId = rangeRefreshId, query = rangeQuery()) {
+  try {
+    const r = await fetch(`/api/daily?${query}&top_n=${currentTopN}${simulateQuerySuffix()}`);
+    const data = await r.json().catch(() => null);
+    if (!isCurrentRangeRefresh(refreshId)) return;
+    if (!r.ok || !data || typeof data !== 'object' || data.error) return;
+    overviewDailySummary = computeDailySummary(data);
+    updateChartFilterUi();
+  } catch (e) {
+    console.error('overview daily summary', e);
+  }
+}
+
 function loadRange() {
   const refreshId = beginRangeRefresh();
   const query = rangeQuery();
@@ -1844,6 +1861,9 @@ function loadRange() {
   loadAll(refreshId, query).finally(() => {
     if (isCurrentRangeRefresh(refreshId)) setStatLoading(false);
   });
+  if (isFocusedChartRequest()) {
+    loadOverviewDailySummary(refreshId, query);
+  }
 }
 
 function applyDaysRange(days, button) {
