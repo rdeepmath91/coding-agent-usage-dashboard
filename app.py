@@ -19,7 +19,7 @@ from dashboard.breakdown import build_harness_model_breakdown, build_snapshot_ha
 from dashboard.intervals import IntervalError, parse_days_value, parse_interval
 from dashboard.pricing import QUALITATIVE_COLORS, chart_color
 from dashboard.simulation import build_simulated_dataset
-from dashboard.snapshot import load_dashboard_snapshot
+from dashboard.snapshot import SnapshotBuildTimeoutError, load_dashboard_snapshot
 from dashboard.source_payloads import (
     CONNECTED_TOOL_IDS,
     build_history_payload,
@@ -213,6 +213,11 @@ def profile_endpoint(name: str, start: float) -> None:
 
 # ── API Routes ──────────────────────────────────────────────────────────────
 
+@app.errorhandler(SnapshotBuildTimeoutError)
+def snapshot_timeout_error(exc):
+    return jsonify({"error": str(exc), "retryable": True}), 503
+
+
 
 @app.route("/api/overview")
 def api_overview():
@@ -237,7 +242,10 @@ def api_overview():
         )["overview"]
         overview["interval"] = interval_metadata
         return jsonify(overview)
-    snapshot = load_dashboard_snapshot(interval.days, interval.start_ms, interval.end_ms)
+    try:
+        snapshot = load_dashboard_snapshot(interval.days, interval.start_ms, interval.end_ms)
+    except SnapshotBuildTimeoutError as exc:
+        return jsonify({"error": str(exc), "retryable": True, "interval": interval_metadata}), 503
     profile_endpoint("api_overview", started)
     payload = build_overview_payload(snapshot, interval.days)
     payload["interval"] = interval_metadata

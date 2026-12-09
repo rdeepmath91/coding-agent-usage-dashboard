@@ -184,6 +184,9 @@ def build_overview_payload(snapshot: dict, days: int | None) -> dict:
     if opencode_unavailable:
         row["metrics_note"] = row.get("source_error") or row.get("metrics_note")
 
+    codex_status = snapshot.get("codex_status") or {}
+    codex_degraded = codex_status.get("status") in {"degraded", "unavailable"} and codex_status.get("partial")
+
     row["tool_sources"] = []
     for source in current_sources:
         item = dict(source)
@@ -200,7 +203,23 @@ def build_overview_payload(snapshot: dict, days: int | None) -> dict:
             })
             if item["id"] == "opencode" and opencode_unavailable:
                 item["metrics_note"] = row.get("source_error")
+            if item["id"] == "codex" and codex_degraded:
+                item.update({
+                    "status": codex_status.get("status", "degraded"),
+                    "status_label": codex_status.get("status_label") or "Degraded",
+                    "metrics_note": codex_status.get("reason") or item.get("metrics_note"),
+                })
         row["tool_sources"].append(item)
+
+    if codex_degraded:
+        row["partial"] = True
+        row.setdefault("degraded_sources", []).append({
+            "id": "codex",
+            "label": "Codex CLI",
+            "status": codex_status.get("status", "degraded"),
+            "reason": codex_status.get("reason"),
+        })
+        row["source_warning"] = codex_status.get("reason")
     return row
 
 
@@ -222,6 +241,10 @@ def daily_records_for_tool(snapshot: dict, selected_tool_id: str | None) -> tupl
     if selected_tool_id in EXTERNAL_RECORD_KEYS:
         records = snapshot[EXTERNAL_RECORD_KEYS[selected_tool_id]]
         if not records:
+            if selected_tool_id == "codex":
+                codex_status = snapshot.get("codex_status") or {}
+                if codex_status.get("reason"):
+                    return [], codex_status["reason"]
             return [], UNAVAILABLE_DAILY_MESSAGES[selected_tool_id]
         return records, None
 
@@ -238,6 +261,10 @@ def daily_records_for_tool(snapshot: dict, selected_tool_id: str | None) -> tupl
         if not records and opencode_error and not any(snapshot.get(spec["records_key"]) for spec in EXTERNAL_SOURCE_SPECS):
             # Only OpenCode was in scope and it is unavailable.
             return [], opencode_error
+        if not records:
+            codex_status = snapshot.get("codex_status") or {}
+            if codex_status.get("reason") and not any(snapshot.get(spec["records_key"]) for spec in EXTERNAL_SOURCE_SPECS if spec["id"] != "codex"):
+                return [], codex_status["reason"]
     return records, None
 
 
