@@ -784,9 +784,8 @@
 
       function setRange(button) {
         rangeButtons.forEach(item => item.setAttribute('aria-pressed', String(item === button)));
-        const existing = activeFilters.querySelector('[data-filter-chip="range"]');
         const value = button.dataset.days === 'all' ? 'All time' : button.dataset.days === 'custom' ? 'Explicit dates' : `${button.dataset.days} days`;
-        if (existing) existing.firstChild.textContent = `Range: ${value} `;
+        setChip('range', value);
       }
 
       function setChip(key, value) {
@@ -838,7 +837,13 @@
       document.getElementById('clear-all').addEventListener('click', () => {
         [...activeFilters.querySelectorAll('.chip')].forEach(chip => chip.remove());
         ['tool-filter', 'model-filter', 'project-filter', 'search-filter'].forEach(id => document.getElementById(id).value = '');
-        rangeButtons.forEach(item => item.setAttribute('aria-pressed', 'false'));
+        const defaultBtn = rangeButtons.find(item => item.dataset.days === '30') || rangeButtons[1];
+        if (defaultBtn) {
+          rangeButtons.forEach(item => item.setAttribute('aria-pressed', String(item === defaultBtn)));
+          setChip('range', '30 days');
+        } else {
+          rangeButtons.forEach(item => item.setAttribute('aria-pressed', 'false'));
+        }
       });
 
       document.querySelectorAll('.bar').forEach(bar => bar.addEventListener('click', () => {
