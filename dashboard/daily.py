@@ -6,6 +6,8 @@ from .config import tool_source_label
 from .pricing import chart_color
 from .token_metrics import effective_token_total
 
+OTHER_CHART_COLOR = "#CBD5E1"
+
 
 def _empty_bucket() -> dict:
     return {
@@ -101,7 +103,7 @@ def build_daily_from_model_records(model_records: list[dict], top_n: int, select
         chart_models.append({
             "id": "other",
             "label": f"Other ({len(other_models)} models)",
-            "color": "#64748B",
+            "color": OTHER_CHART_COLOR,
             "tokens_total": sum(model_total_display.get(mid, 0) for mid in other_models),
             "tokens_effective_total": sum(model_totals.get(mid, 0) for mid in other_models),
             "rank": None,
