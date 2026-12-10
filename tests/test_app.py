@@ -69,6 +69,16 @@ def build_incompatible_opencode_v2_db(db_path: Path) -> None:
     # No rows needed: schema incompatibility is the case under test.
     conn.commit()
     conn.close()
+
+
+def build_incomplete_opencode_v2_db(db_path: Path) -> None:
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE session_v2 (id TEXT PRIMARY KEY)")
+    conn.execute("CREATE TABLE session_message (id TEXT PRIMARY KEY)")
+    conn.commit()
+    conn.close()
+
+
 def write_message(
     conn: sqlite3.Connection,
     *,
@@ -3253,9 +3263,13 @@ class OpenCodeSchemaCompatibilityTests(unittest.TestCase):
         opencode = sources['opencode']
         self.assertEqual(opencode['status'], 'unavailable')
         self.assertEqual(opencode['status_label'], 'Unsupported schema')
-        self.assertIn('session_v2', opencode.get('metrics_note', ''))
-        self.assertIn('session_message', opencode.get('metrics_note', ''))
-        self.assertIn('not verified', opencode.get('metrics_note', ''))
+        self.assertIn('session_v2 and session_message', opencode.get('metrics_note', ''))
+        self.assertIn('verified v2 mapping', opencode.get('metrics_note', ''))
+        self.assertIn('message counting', opencode.get('metrics_note', ''))
+        self.assertIn('date filtering', opencode.get('metrics_note', ''))
+        self.assertIn('model/provider', opencode.get('metrics_note', ''))
+        self.assertIn('token/cache totals', opencode.get('metrics_note', ''))
+        self.assertIn('totals are not guessed', opencode.get('metrics_note', ''))
         self.assertIsNone(opencode.get('sessions'))
         self.assertIsNone(opencode.get('tokens_total'))
         # other sources still present and unaffected
@@ -3293,8 +3307,36 @@ class OpenCodeSchemaCompatibilityTests(unittest.TestCase):
         self.assertEqual(refresh_payload.get('last_updated'), 0)
         self.assertEqual(refresh_payload.get('status'), 'unavailable')
         self.assertEqual(refresh_payload.get('status_label'), 'Unsupported schema')
-        self.assertIn('session_v2', refresh_payload.get('reason', ''))
-        self.assertIn('not verified', refresh_payload.get('reason', ''))
+        self.assertIn('session_v2 and session_message', refresh_payload.get('reason', ''))
+        self.assertIn('verified v2 mapping', refresh_payload.get('reason', ''))
+        self.assertIn('totals are not guessed', refresh_payload.get('reason', ''))
+
+    def test_incomplete_v2_schema_routes_remain_unavailable_without_500(self):
+        incomplete_path = Path(self.tmpdir.name) / "incomplete-opencode-v2.db"
+        build_incomplete_opencode_v2_db(incomplete_path)
+        original_path = dashboard_config.DB_PATH
+        dashboard_config.DB_PATH = str(incomplete_path)
+        dashboard_snapshot.clear_dashboard_snapshot_cache()
+        try:
+            routes = (
+                '/api/overview?days=30',
+                '/api/models?days=30',
+                '/api/daily?days=30&tool_id=opencode',
+                '/api/history?offset=0&limit=20',
+                '/api/breakdown?days=30',
+                '/api/refresh',
+            )
+            responses = [self.client.get(route) for route in routes]
+            self.assertEqual([response.status_code for response in responses], [200] * len(routes))
+            overview = responses[0].get_json()
+            source = next(item for item in overview['tool_sources'] if item['id'] == 'opencode')
+            self.assertEqual(source['status'], 'unavailable')
+            self.assertIsNone(source.get('tokens_total'))
+            self.assertIn('session_v2 and session_message', source.get('metrics_note', ''))
+            self.assertIn('totals are not guessed', source.get('metrics_note', ''))
+        finally:
+            dashboard_config.DB_PATH = original_path
+            dashboard_snapshot.clear_dashboard_snapshot_cache()
 
 
 
