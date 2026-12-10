@@ -693,6 +693,7 @@
   .legend-item.muted { opacity: 0.35; }
   .legend-item.disabled,
   .legend-item:disabled { opacity: 0.42; cursor: not-allowed; }
+  .legend-item[aria-disabled="true"] { cursor: default; }
   .legend-name { overflow: hidden; text-overflow: ellipsis; }
 
   @media (max-width: 1040px) {
@@ -715,7 +716,6 @@
     flex-shrink: 0;
   }
   .legend-item.other { color: var(--text-tertiary); }
-  .legend-item.other .legend-dot { opacity: 0.72; }
   .legend-share { color: var(--text-tertiary); margin-left: 2px; }
 
   /* Table */
@@ -2556,7 +2556,7 @@ function renderLegend(models) {
     item.dataset.modelLabel = m.label || '';
     item.title = m.id === 'other' ? 'Long-tail grouped models' : 'Click to focus this model. Hover to highlight.';
     item.setAttribute('aria-pressed', selectedChartModelId === m.id ? 'true' : 'false');
-    if (m.id === 'other') item.disabled = true;
+    if (m.id === 'other') item.setAttribute('aria-disabled', 'true');
 
     item.appendChild(createLegendDot(m.color));
 
@@ -2573,7 +2573,7 @@ function renderLegend(models) {
     item.addEventListener('mouseleave', () => setLegendHover(null));
     item.addEventListener('focus', () => setLegendHover(item.dataset.modelId));
     item.addEventListener('blur', () => setLegendHover(null));
-    item.addEventListener('click', () => setChartModelFilter(item.dataset.modelId, item.dataset.modelLabel));
+    if (m.id !== 'other') item.addEventListener('click', () => setChartModelFilter(item.dataset.modelId, item.dataset.modelLabel));
     el.appendChild(item);
   });
 }

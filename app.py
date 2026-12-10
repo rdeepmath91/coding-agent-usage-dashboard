@@ -14,7 +14,7 @@ from dashboard.config import (
     KNOWN_TOOL_IDS,
     tool_source_label,
 )
-from dashboard.daily import build_daily_from_model_records
+from dashboard.daily import OTHER_CHART_COLOR, build_daily_from_model_records
 from dashboard.breakdown import build_harness_model_breakdown, build_snapshot_harness_model_breakdown, enrich_model_row
 from dashboard.intervals import IntervalError, parse_days_value, parse_interval
 from dashboard.pricing import QUALITATIVE_COLORS, chart_color
@@ -442,7 +442,7 @@ def api_daily():
             chart_models.append({
                 "id": "other",
                 "label": f"Other ({len(other_models)} models)",
-                "color": "#64748B",
+                "color": OTHER_CHART_COLOR,
                 "tokens_total": sum(model_total_display.get(mid, 0) for mid in other_models),
                 "tokens_effective_total": sum(model_totals.get(mid, 0) for mid in other_models),
                 "rank": None,

@@ -1198,6 +1198,27 @@ class DashboardApiTests(unittest.TestCase):
         self.assertEqual(history.status_code, 200)
         self.assertEqual(build_snapshot.call_count, 2)
 
+    def test_daily_top_eight_and_other_have_distinct_colors(self):
+        rows = [{
+            'date': '2026-05-29', 'chart_model_id': f'p/model-{i}',
+            'label': f'model-{i}', 'model_id': f'model-{i}', 'provider': 'p',
+            'sessions': 1, 'messages': 1, 'tokens_input': 10 - i,
+            'tokens_output': 0, 'tokens_total': 10 - i,
+            'cache_read': 1, 'cache_write': 0,
+        } for i in range(9)]
+        payload = build_daily_from_model_records(rows, 8, None, None)
+        models = payload['models']
+        self.assertEqual([m['id'] for m in models], [f'p/model-{i}' for i in range(8)] + ['other'])
+        self.assertNotIn(models[-1]['color'], [m['color'] for m in models[:-1]])
+        self.assertEqual(payload['data']['2026-05-29']['other']['tokens_effective_total'], 3)
+        self.assertEqual(models[-1]['tokens_effective_total'], 3)
+
+        simulated = self.client.get('/api/daily?simulate=1&days=7&top_n=8').get_json()
+        self.assertEqual(len(simulated['models']), 9)
+        self.assertEqual(simulated['models'][-1]['id'], 'other')
+        self.assertEqual(simulated['models'][-1]['color'], models[-1]['color'])
+        self.assertNotIn(simulated['models'][-1]['color'], [m['color'] for m in simulated['models'][:-1]])
+
     def test_daily_other_zero_bucket_preserves_cache_fields(self):
         payload = build_daily_from_model_records([
             {
@@ -2315,6 +2336,10 @@ class DashboardApiTests(unittest.TestCase):
         self.assertIn("document.createElement('button')", html)
         self.assertIn("className = 'chart-focus-button'", html)
         self.assertIn('item.className = `legend-item', html)
+        self.assertIn('backgroundColor: m.color', html)
+        self.assertIn('item.appendChild(createLegendDot(m.color))', html)
+        self.assertIn("if (m.id === 'other') item.setAttribute('aria-disabled', 'true')", html)
+        self.assertIn("if (m.id !== 'other') item.addEventListener('click'", html)
         self.assertIn("button.textContent = active ? 'Clear focus' : 'Focus chart'", html)
         self.assertIn('role="img" aria-label="Daily effective token volume by model (input + output + cache read + cache write)"', html)
         self.assertIn('role="group" aria-label="Usage date range"', html)
