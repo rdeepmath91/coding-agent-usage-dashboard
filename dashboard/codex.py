@@ -15,7 +15,7 @@ from pathlib import Path
 
 from . import config
 from .config import display_path
-from .codex_rollout_cache import CodexRolloutCache
+from .codex_rollout_cache import CodexRolloutCache, MAX_TIMESTAMP_MS
 from .intervals import resolve_bounds
 from .pricing import estimate_cost, normalize_model, normalize_provider_model, pricing_model_resolution
 from .token_metrics import effective_token_total
@@ -49,29 +49,38 @@ def _parse_ts_ms(value) -> int | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
+        if value <= 0 or value > MAX_TIMESTAMP_MS:
+            return None
         # could be seconds or ms
         try:
             v = int(value)
         except (ValueError, OverflowError):
             return None
-        if v > 10_000_000_000:  # already ms
-            return v
-        if v > 0:
-            return v * 1000
-        return None
+        timestamp_ms = v if v > 10_000_000_000 else v * 1000
+        return timestamp_ms if timestamp_ms <= MAX_TIMESTAMP_MS else None
     if isinstance(value, str):
         raw = value.strip()
         if not raw:
             return None
         # numeric string
         if raw.isdigit():
-            return _parse_ts_ms(int(raw))
+            digits = raw.lstrip("0") or "0"
+            max_digits = str(MAX_TIMESTAMP_MS)
+            if len(digits) > len(max_digits) or (
+                len(digits) == len(max_digits) and digits > max_digits
+            ):
+                return None
+            try:
+                return _parse_ts_ms(int(digits))
+            except (ValueError, OverflowError):
+                return None
         try:
             # ISO8601
             dt = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
-            return int(dt.timestamp() * 1000)
-        except ValueError:
+            timestamp_ms = int(dt.timestamp() * 1000)
+        except (ValueError, OverflowError, OSError):
             return None
+        return timestamp_ms if 0 < timestamp_ms <= MAX_TIMESTAMP_MS else None
     return None
 
 
