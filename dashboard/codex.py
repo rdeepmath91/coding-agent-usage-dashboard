@@ -274,6 +274,8 @@ def _decode_selected_object(text: str, pos: int, fields: dict) -> tuple[dict, in
         if text[pos] == "}":
             return result, pos + 1
         key, pos = decoder.raw_decode(text, pos)
+        if not isinstance(key, str):
+            raise ValueError("Invalid JSON object key")
         while pos < len(text) and text[pos].isspace():
             pos += 1
         if pos >= len(text) or text[pos] != ":":
