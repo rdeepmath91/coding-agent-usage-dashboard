@@ -272,6 +272,9 @@ class CodexRolloutCache:
         except OSError:
             self._delete(cache_key)
             return []
+        if not _is_cached_events(events):
+            self._delete(cache_key)
+            return events
         try:
             current_signature = _file_signature(source_path)
         except OSError:
