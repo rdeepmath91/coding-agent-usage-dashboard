@@ -1682,6 +1682,57 @@ class DashboardApiTests(unittest.TestCase):
             conn.close()
         self.assertEqual(remaining, 0)
 
+    def test_codex_rollout_cache_reparses_invalid_event_shapes(self):
+        self._write_codex_fixture(thread_id="codex-cache-invalid-event")
+        parser = dashboard_codex._parse_codex_usage_events
+        with mock.patch.object(dashboard_codex, "_parse_codex_usage_events", wraps=parser) as parse:
+            expected = dashboard_sources.codex_records(days=30)
+            self.assertEqual(parse.call_count, 1)
+
+            conn = sqlite3.connect(dashboard_config.CODEX_ROLLOUT_CACHE_PATH)
+            try:
+                cached_json = conn.execute(
+                    "SELECT events_json FROM rollout_usage"
+                ).fetchone()[0]
+            finally:
+                conn.close()
+            cached_events = json.loads(cached_json)
+            first_event = cached_events[0]
+            invalid_payloads = [
+                '[{"total":"bad"}]',
+                json.dumps([
+                    {
+                        **first_event,
+                        "total": {
+                            **first_event["total"],
+                            "raw_input_tokens": "bad",
+                        },
+                    },
+                    *cached_events[1:],
+                ]),
+                json.dumps([
+                    {**first_event, "response_id": []},
+                    *cached_events[1:],
+                ]),
+            ]
+
+            for index, events_json in enumerate(invalid_payloads, start=1):
+                with self.subTest(index=index):
+                    conn = sqlite3.connect(dashboard_config.CODEX_ROLLOUT_CACHE_PATH)
+                    try:
+                        conn.execute(
+                            "UPDATE rollout_usage SET events_json = ?",
+                            (events_json,),
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
+
+                    self.assertEqual(dashboard_sources.codex_records(days=30), expected)
+                    self.assertEqual(parse.call_count, index + 1)
+                    self.assertEqual(dashboard_sources.codex_records(days=30), expected)
+                    self.assertEqual(parse.call_count, index + 1)
+
     def test_codex_rollout_cache_enforces_entry_and_byte_limits(self):
         cache_path = Path(self.tmpdir.name) / "bounded-rollout-cache.sqlite3"
         rollout_paths = [Path(self.tmpdir.name) / f"cache-entry-{index}.jsonl" for index in range(2)]
