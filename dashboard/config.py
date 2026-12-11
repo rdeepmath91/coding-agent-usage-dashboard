@@ -18,6 +18,14 @@ DB_PATH = _env_path("OPENCODE_DB_PATH", "~/.local/share/opencode/opencode.db")
 CODEX_STATE_PATH = os.path.expanduser("~/.codex/state_5.sqlite")
 CODEX_SESSIONS_DIR = os.path.expanduser("~/.codex/sessions")
 CODEX_SOURCE_PATH = CODEX_STATE_PATH
+CODEX_ROLLOUT_CACHE_PATH = _env_path(
+    "DASHBOARD_CODEX_ROLLOUT_CACHE_PATH",
+    os.path.join(
+        os.environ.get("XDG_CACHE_HOME") or "~/.cache",
+        "coding-agent-usage-dashboard",
+        "codex-rollouts.sqlite3",
+    ),
+)
 HERMES_STATE_PATH = os.path.expanduser("~/.hermes/state.db")
 
 DEFAULT_HOST = "127.0.0.1"

@@ -1,4 +1,5 @@
 import datetime
+import hashlib
 import json
 import shutil
 import sqlite3
@@ -12,6 +13,7 @@ from pathlib import Path
 import app as dashboard_app
 from dashboard import config as dashboard_config
 from dashboard import codex as dashboard_codex
+from dashboard import codex_rollout_cache as dashboard_codex_rollout_cache
 from dashboard import codex_loader as dashboard_codex_loader
 import os
 import threading
@@ -122,6 +124,7 @@ class DashboardApiTests(unittest.TestCase):
         cls.original_codex_state_path = dashboard_config.CODEX_STATE_PATH
         cls.original_codex_sessions_dir = dashboard_config.CODEX_SESSIONS_DIR
         cls.original_codex_source_path = dashboard_config.CODEX_SOURCE_PATH
+        cls.original_codex_rollout_cache_path = dashboard_config.CODEX_ROLLOUT_CACHE_PATH
         cls.original_hermes_state_path = dashboard_config.HERMES_STATE_PATH
         cls.original_cursor_state_path = dashboard_config.CURSOR_STATE_PATH
         cls.original_cursor_source_path = dashboard_config.CURSOR_SOURCE_PATH
@@ -145,6 +148,7 @@ class DashboardApiTests(unittest.TestCase):
         dashboard_config.CODEX_STATE_PATH = cls.original_codex_state_path
         dashboard_config.CODEX_SESSIONS_DIR = cls.original_codex_sessions_dir
         dashboard_config.CODEX_SOURCE_PATH = cls.original_codex_source_path
+        dashboard_config.CODEX_ROLLOUT_CACHE_PATH = cls.original_codex_rollout_cache_path
         dashboard_config.HERMES_STATE_PATH = cls.original_hermes_state_path
         dashboard_config.CURSOR_STATE_PATH = cls.original_cursor_state_path
         dashboard_config.CURSOR_SOURCE_PATH = cls.original_cursor_source_path
@@ -271,6 +275,9 @@ class DashboardApiTests(unittest.TestCase):
         dashboard_config.CODEX_STATE_PATH = str(self.codex_state_path)
         dashboard_config.CODEX_SESSIONS_DIR = str(self.codex_sessions_dir)
         dashboard_config.CODEX_SOURCE_PATH = str(self.codex_state_path)
+        dashboard_config.CODEX_ROLLOUT_CACHE_PATH = str(
+            Path(self.tmpdir.name) / f"codex-cache-{self._testMethodName}.sqlite3"
+        )
         dashboard_config.HERMES_STATE_PATH = str(self.hermes_state_path)
         dashboard_config.CURSOR_STATE_PATH = str(self.cursor_state_path)
         dashboard_config.CURSOR_SOURCE_PATH = str(self.cursor_state_path)
@@ -1566,6 +1573,188 @@ class DashboardApiTests(unittest.TestCase):
         dashboard_config.CODEX_STATE_PATH = str(state)
         dashboard_config.CODEX_SOURCE_PATH = str(state)
         self.codex_rollout_path = rollout
+
+    def test_codex_rollout_cache_reuses_usage_across_ranges(self):
+        self._write_codex_fixture(thread_id="codex-cache-reuse")
+        lines = self.codex_rollout_path.read_text(encoding="utf-8").splitlines()
+        usage_event = json.loads(lines[1])
+        usage_event["conversation"] = "private rollout text"
+        lines[1] = json.dumps(usage_event)
+        self.codex_rollout_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        parser = dashboard_codex._parse_codex_usage_events
+        with mock.patch.object(dashboard_codex, "_parse_codex_usage_events", wraps=parser) as parse:
+            seven_day_records = dashboard_sources.codex_records(days=7)
+            thirty_day_records = dashboard_sources.codex_records(days=30)
+
+        self.assertEqual(seven_day_records, thirty_day_records)
+        self.assertEqual(parse.call_count, 1)
+        conn = sqlite3.connect(dashboard_config.CODEX_ROLLOUT_CACHE_PATH)
+        try:
+            cached_path, cached_events = conn.execute(
+                "SELECT path, events_json FROM rollout_usage"
+            ).fetchone()
+        finally:
+            conn.close()
+        expected_cache_key = hashlib.sha256(
+            os.fsencode(os.path.abspath(self.codex_rollout_path))
+        ).hexdigest()
+        self.assertEqual(cached_path, expected_cache_key)
+        self.assertNotIn("private rollout text", cached_events)
+        self.assertNotIn("conversation", cached_events)
+        self.assertEqual(Path(dashboard_config.CODEX_ROLLOUT_CACHE_PATH).stat().st_mode & 0o077, 0)
+
+    def test_codex_rollout_cache_invalidates_appended_and_replaced_files(self):
+        now_ms = int(time.time() * 1000)
+        self._write_codex_fixture(thread_id="codex-cache-invalidation")
+        parser = dashboard_codex._parse_codex_usage_events
+        with mock.patch.object(dashboard_codex, "_parse_codex_usage_events", wraps=parser) as parse:
+            dashboard_sources.codex_records(days=30)
+            self.assertEqual(parse.call_count, 1)
+
+            appended = {
+                "timestamp_ms": now_ms - 30000,
+                "total": {"input_tokens": 1700, "cached_input_tokens": 450, "output_tokens": 300},
+                "delta": {"input_tokens": 200, "cached_input_tokens": 50, "output_tokens": 75},
+            }
+            with self.codex_rollout_path.open("a", encoding="utf-8") as handle:
+                handle.write(self._codex_event_line(appended) + "\n")
+            appended_records = dashboard_sources.codex_records(days=30)
+            self.assertEqual(parse.call_count, 2)
+            self.assertEqual(appended_records[0]["tokens_total"], 1550)
+
+            replacement = Path(self.tmpdir.name) / "replacement-rollout.jsonl"
+            replacement.write_text(
+                self._codex_event_line({
+                    "timestamp_ms": now_ms - 15000,
+                    "total": {"input_tokens": 300, "cached_input_tokens": 50, "output_tokens": 25},
+                    "delta": {"input_tokens": 300, "cached_input_tokens": 50, "output_tokens": 25},
+                }) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(replacement, self.codex_rollout_path)
+            replaced_records = dashboard_sources.codex_records(days=30)
+            self.assertEqual(parse.call_count, 3)
+            self.assertEqual(replaced_records[0]["tokens_total"], 275)
+
+    def test_codex_rollout_cache_skips_malformed_lines_and_drops_missing_files(self):
+        now_ms = int(time.time() * 1000)
+        self._write_codex_fixture(thread_id="codex-cache-missing", events=[])
+        valid_event = self._codex_event_line({
+            "timestamp_ms": now_ms - 60000,
+            "kind": "token_usage_record",
+            "response_id": "valid-after-malformed",
+            "total": {"input_tokens": 80, "cached_input_tokens": 20, "output_tokens": 13},
+            "delta": {"input_tokens": 80, "cached_input_tokens": 20, "output_tokens": 13},
+        })
+        self.codex_rollout_path.write_text(
+            '{"type":"event_msg","payload":{"total_token_usage":\n' + valid_event + "\n",
+            encoding="utf-8",
+        )
+
+        parser = dashboard_codex._parse_codex_usage_events
+        with mock.patch.object(dashboard_codex, "_parse_codex_usage_events", wraps=parser) as parse:
+            first = dashboard_sources.codex_records(days=30)
+            second = dashboard_sources.codex_records(days=30)
+            self.assertEqual(first, second)
+            self.assertEqual(len(first), 1)
+            self.assertEqual(first[0]["tokens_total"], 73)
+            self.assertEqual(parse.call_count, 1)
+
+            cache_conn = sqlite3.connect(dashboard_config.CODEX_ROLLOUT_CACHE_PATH)
+            try:
+                cache_conn.execute("UPDATE rollout_usage SET events_json = 'broken-cache-json'")
+                cache_conn.commit()
+            finally:
+                cache_conn.close()
+            recovered = dashboard_sources.codex_records(days=30)
+            self.assertEqual(recovered, first)
+            self.assertEqual(parse.call_count, 2)
+
+            self.codex_rollout_path.unlink()
+            self.assertEqual(dashboard_sources.codex_records(days=30), [])
+            self.assertEqual(parse.call_count, 2)
+
+        conn = sqlite3.connect(dashboard_config.CODEX_ROLLOUT_CACHE_PATH)
+        try:
+            remaining = conn.execute("SELECT COUNT(*) FROM rollout_usage").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(remaining, 0)
+
+    def test_codex_rollout_cache_enforces_entry_and_byte_limits(self):
+        cache_path = Path(self.tmpdir.name) / "bounded-rollout-cache.sqlite3"
+        rollout_paths = [Path(self.tmpdir.name) / f"cache-entry-{index}.jsonl" for index in range(2)]
+        for path in rollout_paths:
+            path.write_text("fixture", encoding="utf-8")
+
+        with mock.patch.object(dashboard_codex_rollout_cache, "MAX_CACHE_ENTRIES", 1):
+            with dashboard_codex_rollout_cache.CodexRolloutCache(cache_path) as cache:
+                for index, path in enumerate(rollout_paths):
+                    cache.get_or_parse(path, lambda _path, value=index: [{"value": value}])
+
+        conn = sqlite3.connect(cache_path)
+        try:
+            cached_count = conn.execute("SELECT COUNT(*) FROM rollout_usage").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(cached_count, 1)
+
+        concurrent_cache_path = Path(self.tmpdir.name) / "concurrent-rollout-cache.sqlite3"
+        with mock.patch.object(dashboard_codex_rollout_cache, "MAX_CACHE_ENTRIES", 1):
+            with mock.patch.object(dashboard_codex_rollout_cache, "COMMIT_EVERY_WRITES", 1):
+                first_cache = dashboard_codex_rollout_cache.CodexRolloutCache(concurrent_cache_path)
+                second_cache = dashboard_codex_rollout_cache.CodexRolloutCache(concurrent_cache_path)
+                try:
+                    first_cache.get_or_parse(rollout_paths[0], lambda _path: [{"value": "first"}])
+                    second_cache.get_or_parse(rollout_paths[1], lambda _path: [{"value": "second"}])
+                finally:
+                    first_cache.close()
+                    second_cache.close()
+        conn = sqlite3.connect(concurrent_cache_path)
+        try:
+            concurrent_entry_count = conn.execute("SELECT COUNT(*) FROM rollout_usage").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(concurrent_entry_count, 1)
+
+        byte_cache_path = Path(self.tmpdir.name) / "bounded-byte-cache.sqlite3"
+        with mock.patch.object(dashboard_codex_rollout_cache, "MAX_CACHE_ENTRIES", 10):
+            with mock.patch.object(dashboard_codex_rollout_cache, "MAX_CACHE_BYTES", 20):
+                with dashboard_codex_rollout_cache.CodexRolloutCache(byte_cache_path) as cache:
+                    for index, path in enumerate(rollout_paths):
+                        cache.get_or_parse(path, lambda _path, value=index: [{"value": value}])
+        conn = sqlite3.connect(byte_cache_path)
+        try:
+            byte_count, entry_count = conn.execute(
+                "SELECT COALESCE(SUM(length(events_json)), 0), COUNT(*) FROM rollout_usage"
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertLessEqual(byte_count, 20)
+        self.assertEqual(entry_count, 1)
+
+        oversized_cache_path = Path(self.tmpdir.name) / "oversized-rollout-cache.sqlite3"
+        with mock.patch.object(dashboard_codex_rollout_cache, "MAX_EVENT_CACHE_BYTES", 1):
+            with dashboard_codex_rollout_cache.CodexRolloutCache(oversized_cache_path) as cache:
+                cache.get_or_parse(rollout_paths[0], lambda _path: [{"value": "too large"}])
+        conn = sqlite3.connect(oversized_cache_path)
+        try:
+            oversized_count = conn.execute("SELECT COUNT(*) FROM rollout_usage").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(oversized_count, 0)
+
+    def test_codex_rollout_cache_failure_falls_back_to_parser(self):
+        cache_path = Path(self.tmpdir.name) / "cache-path-is-a-directory"
+        cache_path.mkdir()
+        rollout_path = Path(self.tmpdir.name) / "uncached-rollout.jsonl"
+        rollout_path.write_text("fixture", encoding="utf-8")
+
+        with dashboard_codex_rollout_cache.CodexRolloutCache(cache_path) as cache:
+            events = cache.get_or_parse(rollout_path, lambda _path: [{"timestamp_ms": 123}])
+
+        self.assertEqual(events, [{"timestamp_ms": 123}])
 
     @staticmethod
     def _codex_timestamp(timestamp_ms: int) -> str:
