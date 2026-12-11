@@ -15,6 +15,7 @@ from pathlib import Path
 
 from . import config
 from .config import display_path
+from .codex_rollout_cache import CodexRolloutCache, MAX_TIMESTAMP_MS
 from .intervals import resolve_bounds
 from .pricing import estimate_cost, normalize_model, normalize_provider_model, pricing_model_resolution
 from .token_metrics import effective_token_total
@@ -25,7 +26,7 @@ def _safe_int(value, default: int | None = 0) -> int | None:
         return default
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -45,27 +46,41 @@ def _line_has_usage(line: str) -> bool:
 def _parse_ts_ms(value) -> int | None:
     if value is None:
         return None
-    if isinstance(value, (int, float)):
-        # could be seconds or ms
-        v = int(value)
-        if v > 10_000_000_000:  # already ms
-            return v
-        if v > 0:
-            return v * 1000
+    if isinstance(value, bool):
         return None
+    if isinstance(value, (int, float)):
+        if value <= 0 or value > MAX_TIMESTAMP_MS:
+            return None
+        # could be seconds or ms
+        try:
+            v = int(value)
+        except (ValueError, OverflowError):
+            return None
+        timestamp_ms = v if v > 10_000_000_000 else v * 1000
+        return timestamp_ms if timestamp_ms <= MAX_TIMESTAMP_MS else None
     if isinstance(value, str):
         raw = value.strip()
         if not raw:
             return None
         # numeric string
         if raw.isdigit():
-            return _parse_ts_ms(int(raw))
+            digits = raw.lstrip("0") or "0"
+            max_digits = str(MAX_TIMESTAMP_MS)
+            if len(digits) > len(max_digits) or (
+                len(digits) == len(max_digits) and digits > max_digits
+            ):
+                return None
+            try:
+                return _parse_ts_ms(int(digits))
+            except (ValueError, OverflowError):
+                return None
         try:
             # ISO8601
             dt = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
-            return int(dt.timestamp() * 1000)
-        except ValueError:
+            timestamp_ms = int(dt.timestamp() * 1000)
+        except (ValueError, OverflowError, OSError):
             return None
+        return timestamp_ms if 0 < timestamp_ms <= MAX_TIMESTAMP_MS else None
     return None
 
 
@@ -73,8 +88,16 @@ def _extract_usage(obj: dict, payload: dict) -> tuple[dict | None, dict | None, 
     """Return (cumulative_total, delta, response_id, kind)."""
     if not isinstance(payload, dict):
         payload = {}
-    ptype = payload.get("type") or obj.get("type") or ""
-    response_id = payload.get("response_id") or obj.get("response_id")
+    ptype = payload.get("type")
+    if not isinstance(ptype, str) or not ptype:
+        ptype = obj.get("type")
+    if not isinstance(ptype, str):
+        ptype = ""
+    response_id = payload.get("response_id")
+    if not isinstance(response_id, str) or not response_id:
+        response_id = obj.get("response_id")
+    if not isinstance(response_id, str):
+        response_id = None
 
     # token_usage_record: fixture writes top-level type token_usage_record with payload fields
     if ptype == "token_usage_record" or obj.get("type") == "token_usage_record":
@@ -273,6 +296,8 @@ def _decode_selected_object(text: str, pos: int, fields: dict) -> tuple[dict, in
         if text[pos] == "}":
             return result, pos + 1
         key, pos = decoder.raw_decode(text, pos)
+        if not isinstance(key, str):
+            raise ValueError("Invalid JSON object key")
         while pos < len(text) and text[pos].isspace():
             pos += 1
         if pos >= len(text) or text[pos] != ":":
@@ -292,48 +317,53 @@ def _decode_selected_object(text: str, pos: int, fields: dict) -> tuple[dict, in
                 result[key], pos = decoder.raw_decode(text, pos)
 
 
-def _iter_codex_usage_events(path: str | None) -> list[dict]:
+def _parse_codex_usage_events(path: str) -> list[dict]:
     """Metadata-only extraction of usage events from a rollout JSONL."""
-    if not path:
-        return []
     p = Path(path)
-    if not p.exists():
-        return []
     events: list[dict] = []
-    try:
-        with p.open("r", encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                if not _line_has_usage(line):
-                    continue
-                try:
-                    obj, _ = _decode_selected_object(line, 0, _EVENT_FIELDS)
-                except (json.JSONDecodeError, ValueError):
-                    continue
-                if not isinstance(obj, dict):
-                    continue
-                payload = obj.get("payload")
-                if not isinstance(payload, dict):
-                    continue
-                total, delta, response_id, kind = _extract_usage(obj, payload)
-                total_f = _usage_fields(total)
-                delta_f = _usage_fields(delta)
-                if not _has_any_token_value(total_f) and not _has_any_token_value(delta_f):
-                    continue
-                ts_ms = _parse_ts_ms(obj.get("timestamp"))
-                # some events carry timestamp elsewhere
-                if ts_ms is None:
-                    ts_ms = _parse_ts_ms(payload.get("timestamp"))
-                events.append({
-                    "timestamp_ms": ts_ms,
-                    "total": total_f,
-                    "delta": delta_f,
-                    "response_id": response_id,
-                    "kind": kind,
-                })
-    except OSError:
-        return []
+    with p.open("r", encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            if not _line_has_usage(line):
+                continue
+            try:
+                obj, _ = _decode_selected_object(line, 0, _EVENT_FIELDS)
+            except (json.JSONDecodeError, ValueError, IndexError, RecursionError):
+                continue
+            if not isinstance(obj, dict):
+                continue
+            payload = obj.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            total, delta, response_id, kind = _extract_usage(obj, payload)
+            total_f = _usage_fields(total)
+            delta_f = _usage_fields(delta)
+            if not _has_any_token_value(total_f) and not _has_any_token_value(delta_f):
+                continue
+            ts_ms = _parse_ts_ms(obj.get("timestamp"))
+            # some events carry timestamp elsewhere
+            if ts_ms is None:
+                ts_ms = _parse_ts_ms(payload.get("timestamp"))
+            events.append({
+                "timestamp_ms": ts_ms,
+                "total": total_f,
+                "delta": delta_f,
+                "response_id": response_id,
+                "kind": kind,
+            })
     # preserve file order; timestamps may be missing but usually present
     return events
+
+
+def _iter_codex_usage_events(
+    path: str | None,
+    cache: CodexRolloutCache | None = None,
+) -> list[dict]:
+    if not path:
+        return []
+    if cache is not None:
+        return cache.get_or_parse(path, _parse_codex_usage_events)
+    with CodexRolloutCache(config.CODEX_ROLLOUT_CACHE_PATH) as rollout_cache:
+        return rollout_cache.get_or_parse(path, _parse_codex_usage_events)
 
 def _collect_deltas(events: list[dict], *, include_unanchored_total: bool = True) -> list[dict]:
     """Convert raw events to per-event positive deltas, deduping repeats."""
@@ -505,102 +535,103 @@ def codex_records(
         conn.close()
 
     records: list[dict] = []
-    for row in rows:
-        events = _iter_codex_usage_events(row["rollout_path"])
-        deltas = _collect_deltas(
-            events,
-            include_unanchored_total=start_ms is None and end_ms is None,
-        )
-        # filter by event timestamp
-        filtered: list[dict] = []
-        for ev in deltas:
-            ts = ev.get("timestamp_ms")
-            if ts is None:
-                # no timestamp: only include when no explicit interval
-                if start_ms is None and end_ms is None:
-                    filtered.append(ev)
+    with CodexRolloutCache(config.CODEX_ROLLOUT_CACHE_PATH) as rollout_cache:
+        for row in rows:
+            events = _iter_codex_usage_events(row["rollout_path"], cache=rollout_cache)
+            deltas = _collect_deltas(
+                events,
+                include_unanchored_total=start_ms is None and end_ms is None,
+            )
+            # filter by event timestamp
+            filtered: list[dict] = []
+            for ev in deltas:
+                ts = ev.get("timestamp_ms")
+                if ts is None:
+                    # no timestamp: only include when no explicit interval
+                    if start_ms is None and end_ms is None:
+                        filtered.append(ev)
+                    continue
+                if start_ms is not None and ts < start_ms:
+                    continue
+                if end_ms is not None and ts >= end_ms:
+                    continue
+                filtered.append(ev)
+            if not filtered:
                 continue
-            if start_ms is not None and ts < start_ms:
-                continue
-            if end_ms is not None and ts >= end_ms:
-                continue
-            filtered.append(ev)
-        if not filtered:
-            continue
 
-        # group by local event date
-        by_date: dict[str, list[dict]] = {}
-        for ev in filtered:
-            ts = ev.get("timestamp_ms")
-            if ts is None:
-                day = None
-            else:
-                day = datetime.datetime.fromtimestamp(ts / 1000).date().isoformat()
-            key = day or "unknown"
-            by_date.setdefault(key, []).append(ev)
+            # group by local event date
+            by_date: dict[str, list[dict]] = {}
+            for ev in filtered:
+                ts = ev.get("timestamp_ms")
+                if ts is None:
+                    day = None
+                else:
+                    day = datetime.datetime.fromtimestamp(ts / 1000).date().isoformat()
+                key = day or "unknown"
+                by_date.setdefault(key, []).append(ev)
 
-        model_id = row["model"] or "unknown"
-        provider = row["model_provider"] or "unknown"
-        provider, model_id = normalize_provider_model(provider, model_id)
-        created_ms = _safe_int(row["created_ms"], 0) or 0
-        updated_ms = _safe_int(row["updated_ms"], created_ms) or created_ms
-        created_dt = datetime.datetime.fromtimestamp(created_ms / 1000) if created_ms else None
-        updated_dt = datetime.datetime.fromtimestamp(updated_ms / 1000) if updated_ms else None
-        thread_id = row["id"]
-        title = row["title"] or (row["preview"] if "preview" in row.keys() else "") or thread_id
-        cwd = row["cwd"]
+            model_id = row["model"] or "unknown"
+            provider = row["model_provider"] or "unknown"
+            provider, model_id = normalize_provider_model(provider, model_id)
+            created_ms = _safe_int(row["created_ms"], 0) or 0
+            updated_ms = _safe_int(row["updated_ms"], created_ms) or created_ms
+            created_dt = datetime.datetime.fromtimestamp(created_ms / 1000) if created_ms else None
+            updated_dt = datetime.datetime.fromtimestamp(updated_ms / 1000) if updated_ms else None
+            thread_id = row["id"]
+            title = row["title"] or (row["preview"] if "preview" in row.keys() else "") or thread_id
+            cwd = row["cwd"]
 
-        for day_key, day_events in by_date.items():
-            totals = _sum_delta_fields(day_events)
-            raw_input_tokens = totals.get("raw_input_tokens")
-            output_tokens = totals.get("output_tokens")
-            cache_read = totals.get("cache_read_tokens")
-            input_tokens = raw_input_tokens
-            if raw_input_tokens is not None and cache_read is not None:
-                input_tokens = max(0, raw_input_tokens - cache_read)
-            # representative timestamp: latest event in day
-            ts_vals = [ev.get("timestamp_ms") for ev in day_events if ev.get("timestamp_ms")]
-            rep_ts = max(ts_vals) if ts_vals else updated_ms
-            rep_dt = datetime.datetime.fromtimestamp(rep_ts / 1000) if rep_ts else updated_dt
-            date_value = day_key if day_key != "unknown" else (rep_dt.date().isoformat() if rep_dt else None)
-            records.append({
-                "tool": "Codex CLI",
-                "tool_id": "codex",
-                "tool_color": config.TOOL_COLOR_MAP.get("codex", "#BA68C8"),
-                "source_path": display_path(config.CODEX_SOURCE_PATH),
-                "id": thread_id,
-                "session_id": thread_id,
-                "timestamp": rep_ts,
-                "created": rep_dt.strftime("%Y-%m-%d %H:%M:%S") if rep_dt else None,
-                "created_at": created_dt.strftime("%Y-%m-%d %H:%M:%S") if created_dt else None,
-                "updated": updated_dt.strftime("%Y-%m-%d %H:%M:%S") if updated_dt else None,
-                "date": date_value,
-                "title": title,
-                "directory": cwd,
-                "provider": provider,
-                "model_id": model_id,
-                "model": f"{provider}/{model_id}",
-                "chart_model_id": f"{provider}/{model_id}",
-                "label": normalize_model(json.dumps({"id": model_id, "providerID": provider}))["label"],
-                "sessions": 1,
-                "messages": len(day_events),
-                "tokens_input": input_tokens,
-                "raw_tokens_input": raw_input_tokens,
-                "tokens_output": output_tokens,
-                "tokens_total": (input_tokens or 0) + (output_tokens or 0) if input_tokens is not None and output_tokens is not None else None,
-                "tokens_effective_total": effective_token_total(
-                    (input_tokens or 0) + (output_tokens or 0) if input_tokens is not None and output_tokens is not None else None,
-                    cache_read,
-                    None,
-                ),
-                "cache_read": cache_read,
-                "cache_write": None,
-                "cache_write_available": False,
-                "metrics_note": "Codex interval totals use timestamped rollout usage events inside the selected range (deltas/snapshots deduped; metadata-only parse). Cache write is unavailable.",
-                "files_changed": None,
-                "additions": None,
-                "deletions": None,
-            })
+            for day_key, day_events in by_date.items():
+                totals = _sum_delta_fields(day_events)
+                raw_input_tokens = totals.get("raw_input_tokens")
+                output_tokens = totals.get("output_tokens")
+                cache_read = totals.get("cache_read_tokens")
+                input_tokens = raw_input_tokens
+                if raw_input_tokens is not None and cache_read is not None:
+                    input_tokens = max(0, raw_input_tokens - cache_read)
+                # representative timestamp: latest event in day
+                ts_vals = [ev.get("timestamp_ms") for ev in day_events if ev.get("timestamp_ms")]
+                rep_ts = max(ts_vals) if ts_vals else updated_ms
+                rep_dt = datetime.datetime.fromtimestamp(rep_ts / 1000) if rep_ts else updated_dt
+                date_value = day_key if day_key != "unknown" else (rep_dt.date().isoformat() if rep_dt else None)
+                records.append({
+                    "tool": "Codex CLI",
+                    "tool_id": "codex",
+                    "tool_color": config.TOOL_COLOR_MAP.get("codex", "#BA68C8"),
+                    "source_path": display_path(config.CODEX_SOURCE_PATH),
+                    "id": thread_id,
+                    "session_id": thread_id,
+                    "timestamp": rep_ts,
+                    "created": rep_dt.strftime("%Y-%m-%d %H:%M:%S") if rep_dt else None,
+                    "created_at": created_dt.strftime("%Y-%m-%d %H:%M:%S") if created_dt else None,
+                    "updated": updated_dt.strftime("%Y-%m-%d %H:%M:%S") if updated_dt else None,
+                    "date": date_value,
+                    "title": title,
+                    "directory": cwd,
+                    "provider": provider,
+                    "model_id": model_id,
+                    "model": f"{provider}/{model_id}",
+                    "chart_model_id": f"{provider}/{model_id}",
+                    "label": normalize_model(json.dumps({"id": model_id, "providerID": provider}))["label"],
+                    "sessions": 1,
+                    "messages": len(day_events),
+                    "tokens_input": input_tokens,
+                    "raw_tokens_input": raw_input_tokens,
+                    "tokens_output": output_tokens,
+                    "tokens_total": (input_tokens or 0) + (output_tokens or 0) if input_tokens is not None and output_tokens is not None else None,
+                    "tokens_effective_total": effective_token_total(
+                        (input_tokens or 0) + (output_tokens or 0) if input_tokens is not None and output_tokens is not None else None,
+                        cache_read,
+                        None,
+                    ),
+                    "cache_read": cache_read,
+                    "cache_write": None,
+                    "cache_write_available": False,
+                    "metrics_note": "Codex interval totals use timestamped rollout usage events inside the selected range (deltas/snapshots deduped; metadata-only parse). Cache write is unavailable.",
+                    "files_changed": None,
+                    "additions": None,
+                    "deletions": None,
+                })
     return records
 
 
