@@ -1,0 +1,270 @@
+"""Bounded persistent cache for metadata parsed from Codex rollout JSONL files."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+import time
+from pathlib import Path
+from typing import Callable
+
+CACHE_SCHEMA_VERSION = 1
+MAX_CACHE_ENTRIES = 8192
+MAX_CACHE_BYTES = 128 * 1024 * 1024
+MAX_EVENT_CACHE_BYTES = 4 * 1024 * 1024
+COMMIT_EVERY_WRITES = 32
+_TABLE = "rollout_usage"
+
+
+def _file_signature(path: str) -> tuple[int, int, int, int, int]:
+    stat = os.stat(path)
+    return (
+        int(stat.st_dev),
+        int(stat.st_ino),
+        int(stat.st_size),
+        int(getattr(stat, "st_mtime_ns", stat.st_mtime * 1_000_000_000)),
+        int(getattr(stat, "st_ctime_ns", stat.st_ctime * 1_000_000_000)),
+    )
+
+
+class CodexRolloutCache:
+    """Cache selected usage events by path and cheap filesystem metadata.
+
+    Only parsed token-usage metadata is persisted; rollout text is never copied
+    into the cache. A cache failure falls back to parsing the source file.
+    """
+
+    def __init__(self, path: str | os.PathLike[str] | None):
+        self.path = Path(path).expanduser() if path else None
+        self._connection: sqlite3.Connection | None = None
+        self._pending_writes = 0
+        self._entry_count = 0
+        self._event_bytes = 0
+        if self.path is None:
+            return
+
+        try:
+            if self.path.is_symlink():
+                return
+            self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            connection = sqlite3.connect(self.path, timeout=0.1)
+            self._connection = connection
+            connection.execute("PRAGMA busy_timeout=100")
+            version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            if version > CACHE_SCHEMA_VERSION:
+                self._disable()
+                return
+            if version < CACHE_SCHEMA_VERSION:
+                connection.execute(f"DROP TABLE IF EXISTS {_TABLE}")
+            connection.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS {_TABLE} (
+                    path TEXT PRIMARY KEY,
+                    device INTEGER NOT NULL,
+                    inode INTEGER NOT NULL,
+                    size INTEGER NOT NULL,
+                    mtime_ns INTEGER NOT NULL,
+                    ctime_ns INTEGER NOT NULL,
+                    events_json TEXT NOT NULL,
+                    parsed_at_ns INTEGER NOT NULL
+                )
+                """
+            )
+            connection.execute(f"CREATE INDEX IF NOT EXISTS {_TABLE}_parsed_at ON {_TABLE}(parsed_at_ns)")
+            connection.execute(f"PRAGMA user_version = {CACHE_SCHEMA_VERSION}")
+            connection.commit()
+            os.chmod(self.path, 0o600)
+            self._entry_count, self._event_bytes = connection.execute(
+                f"SELECT COUNT(*), COALESCE(SUM(length(events_json)), 0) FROM {_TABLE}"
+            ).fetchone()
+            self._prune_if_needed()
+        except (OSError, sqlite3.Error):
+            self._disable()
+
+    def __enter__(self) -> CodexRolloutCache:
+        return self
+
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        self.close()
+
+    def _disable(self) -> None:
+        connection = self._connection
+        self._connection = None
+        if connection is not None:
+            try:
+                connection.close()
+            except sqlite3.Error:
+                pass
+
+    def _delete(self, path: str) -> None:
+        connection = self._connection
+        if connection is None:
+            return
+        try:
+            row = connection.execute(
+                f"SELECT length(events_json) FROM {_TABLE} WHERE path = ?", (path,)
+            ).fetchone()
+            if row is None:
+                return
+            connection.execute(f"DELETE FROM {_TABLE} WHERE path = ?", (path,))
+            self._entry_count -= 1
+            self._event_bytes -= int(row[0] or 0)
+            self._pending_writes += 1
+            self._prune_if_needed(force=self._pending_writes >= COMMIT_EVERY_WRITES)
+        except sqlite3.Error:
+            self._disable()
+
+    def _prune_if_needed(self, *, force: bool = False) -> None:
+        connection = self._connection
+        if connection is None:
+            return
+        if not force and self._entry_count <= MAX_CACHE_ENTRIES and self._event_bytes <= MAX_CACHE_BYTES:
+            return
+        try:
+            self._entry_count, self._event_bytes = connection.execute(
+                f"SELECT COUNT(*), COALESCE(SUM(length(events_json)), 0) FROM {_TABLE}"
+            ).fetchone()
+            if self._entry_count <= MAX_CACHE_ENTRIES and self._event_bytes <= MAX_CACHE_BYTES:
+                if force and self._pending_writes:
+                    connection.commit()
+                    self._pending_writes = 0
+                return
+            rows = connection.execute(
+                f"SELECT path, length(events_json) FROM {_TABLE} ORDER BY parsed_at_ns DESC, path DESC"
+            ).fetchall()
+            kept_paths: set[str] = set()
+            kept_bytes = 0
+            for path, byte_count in rows:
+                byte_count = int(byte_count or 0)
+                if len(kept_paths) < MAX_CACHE_ENTRIES and kept_bytes + byte_count <= MAX_CACHE_BYTES:
+                    kept_paths.add(path)
+                    kept_bytes += byte_count
+            evicted = [(path,) for path, _ in rows if path not in kept_paths]
+            if evicted:
+                connection.executemany(f"DELETE FROM {_TABLE} WHERE path = ?", evicted)
+                self._entry_count = len(kept_paths)
+                self._event_bytes = kept_bytes
+                connection.commit()
+                self._pending_writes = 0
+        except sqlite3.Error:
+            self._disable()
+
+    def _store(self, path: str, signature: tuple[int, int, int, int, int], events_json: str) -> None:
+        connection = self._connection
+        if connection is None:
+            return
+        try:
+            previous = connection.execute(
+                f"SELECT length(events_json) FROM {_TABLE} WHERE path = ?", (path,)
+            ).fetchone()
+            connection.execute(
+                f"""
+                INSERT INTO {_TABLE} (
+                    path, device, inode, size, mtime_ns, ctime_ns, events_json, parsed_at_ns
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(path) DO UPDATE SET
+                    device = excluded.device,
+                    inode = excluded.inode,
+                    size = excluded.size,
+                    mtime_ns = excluded.mtime_ns,
+                    ctime_ns = excluded.ctime_ns,
+                    events_json = excluded.events_json,
+                    parsed_at_ns = excluded.parsed_at_ns
+                """,
+                (path, *signature, events_json, time.time_ns()),
+            )
+            if previous is None:
+                self._entry_count += 1
+            else:
+                self._event_bytes -= int(previous[0] or 0)
+            self._event_bytes += len(events_json)
+            self._pending_writes += 1
+            self._prune_if_needed(force=self._pending_writes >= COMMIT_EVERY_WRITES)
+        except sqlite3.Error:
+            self._disable()
+
+    @staticmethod
+    def _parse_safely(path: str, parser: Callable[[str], list[dict]]) -> list[dict]:
+        try:
+            return parser(path)
+        except OSError:
+            return []
+
+    def get_or_parse(self, path: str | os.PathLike[str] | None, parser: Callable[[str], list[dict]]) -> list[dict]:
+        if not path:
+            return []
+        try:
+            source_path = os.path.abspath(os.path.expanduser(os.fspath(path)))
+        except (TypeError, ValueError):
+            return []
+        cache_key = hashlib.sha256(os.fsencode(source_path)).hexdigest()
+
+        connection = self._connection
+        if connection is None:
+            return self._parse_safely(source_path, parser)
+
+        try:
+            signature = _file_signature(source_path)
+        except OSError:
+            self._delete(cache_key)
+            return []
+
+        try:
+            cached = connection.execute(
+                f"""
+                SELECT device, inode, size, mtime_ns, ctime_ns, events_json
+                FROM {_TABLE} WHERE path = ?
+                """,
+                (cache_key,),
+            ).fetchone()
+        except sqlite3.Error:
+            self._disable()
+            return self._parse_safely(source_path, parser)
+
+        if cached is not None and tuple(cached[:5]) == signature:
+            try:
+                events = json.loads(cached[5])
+            except (TypeError, ValueError):
+                self._delete(cache_key)
+            else:
+                if isinstance(events, list) and all(isinstance(event, dict) for event in events):
+                    return events
+                self._delete(cache_key)
+
+        try:
+            events = parser(source_path)
+        except OSError:
+            self._delete(cache_key)
+            return []
+        try:
+            current_signature = _file_signature(source_path)
+        except OSError:
+            self._delete(cache_key)
+            return events
+        if current_signature != signature:
+            self._delete(cache_key)
+            return events
+
+        try:
+            events_json = json.dumps(events, separators=(",", ":"), ensure_ascii=True)
+        except (TypeError, ValueError):
+            self._delete(cache_key)
+            return events
+        if len(events_json) > MAX_EVENT_CACHE_BYTES:
+            self._delete(cache_key)
+            return events
+        self._store(cache_key, signature, events_json)
+        return events
+
+    def close(self) -> None:
+        connection = self._connection
+        if connection is None:
+            return
+        try:
+            self._prune_if_needed(force=bool(self._pending_writes))
+        except sqlite3.Error:
+            pass
+        finally:
+            self._disable()
