@@ -129,3 +129,5 @@ The APIs accept the same selection:
 - `from=YYYY-MM-DD&to=YYYY-MM-DD` for an inclusive calendar interval
 
 Invalid, incomplete, or reversed intervals return HTTP 400. `/api/overview`, `/api/models`, `/api/daily`, `/api/usage-history`, and the `/api/history` alias apply the selected interval to their results.
+
+Live `/api/daily` responses expose `date_axis`: `calendar` means the selected sources are complete and every date in the bounded range is shown; absent model/day buckets are known zero. `calendar_partial` means the date range is shown but at least one selected source is incomplete, so absent buckets stay unknown rather than becoming zero. For all-time queries, the calendar spans the first through last observed record. `observed` is used when an all-time query has no records or any requested span exceeds 3,660 days; only dates with records are returned. The chart keeps absent model buckets sparse in the payload. Simulated responses use a complete calendar for their generated range.

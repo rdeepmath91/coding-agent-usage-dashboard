@@ -7,6 +7,23 @@ from .pricing import chart_color
 from .token_metrics import effective_token_total
 
 OTHER_CHART_COLOR = "#CBD5E1"
+MAX_DAILY_AXIS_DAYS = 3660
+
+
+def calendar_daily_dates(
+    start_date: datetime.date | None,
+    end_date: datetime.date | None,
+) -> list[str] | None:
+    """Return a bounded inclusive calendar axis, or None when it is unsafe."""
+    if start_date is None or end_date is None or end_date < start_date:
+        return None
+    day_count = (end_date - start_date).days + 1
+    if day_count > MAX_DAILY_AXIS_DAYS:
+        return None
+    return [
+        (start_date + datetime.timedelta(days=offset)).isoformat()
+        for offset in range(day_count)
+    ]
 
 
 def _empty_bucket() -> dict:
@@ -22,7 +39,14 @@ def _empty_bucket() -> dict:
     }
 
 
-def build_daily_from_model_records(model_records: list[dict], top_n: int, selected_model_id: str | None, selected_tool_id: str | None) -> dict:
+def build_daily_from_model_records(
+    model_records: list[dict],
+    top_n: int,
+    selected_model_id: str | None,
+    selected_tool_id: str | None,
+    date_axis: list[str] | None = None,
+    fill_missing_models: bool = True,
+) -> dict:
     daily_data = {}
     model_map = {}
     all_models_ordered = []
@@ -60,11 +84,11 @@ def build_daily_from_model_records(model_records: list[dict], top_n: int, select
             row.get("cache_write"),
         )
 
-    dates = sorted(daily_data.keys())
+    dates = sorted(set(daily_data).union(date_axis or []))
     model_totals = {}
     model_total_display = {}
     for dt in dates:
-        for mid, bucket in daily_data[dt].items():
+        for mid, bucket in daily_data.get(dt, {}).items():
             model_totals[mid] = model_totals.get(mid, 0) + bucket["tokens_effective_total"]
             model_total_display[mid] = model_total_display.get(mid, 0) + bucket["tokens_total"]
     all_models_ordered.sort(key=lambda m: model_totals.get(m, 0), reverse=True)
@@ -76,12 +100,22 @@ def build_daily_from_model_records(model_records: list[dict], top_n: int, select
 
     chart_data = {}
     for dt in dates:
-        chart_data[dt] = {mid: daily_data[dt][mid] if mid in daily_data[dt] else _empty_bucket() for mid in top_models}
+        day_data = daily_data.get(dt)
+        if not day_data:
+            chart_data[dt] = {}
+            continue
+        if fill_missing_models:
+            chart_data[dt] = {
+                mid: day_data[mid] if mid in day_data else _empty_bucket()
+                for mid in top_models
+            }
+        else:
+            chart_data[dt] = {mid: day_data[mid] for mid in top_models if mid in day_data}
         other = _empty_bucket()
-        for mid in sorted(daily_data[dt], key=model_order.__getitem__):
+        for mid in sorted(day_data, key=model_order.__getitem__):
             if mid in top_model_set:
                 continue
-            row = daily_data[dt][mid]
+            row = day_data[mid]
             for key in other:
                 other[key] += row.get(key, 0)
         if not selected_model_id and (other["tokens_total"] > 0 or other["sessions"] > 0):
@@ -108,8 +142,10 @@ def build_daily_from_model_records(model_records: list[dict], top_n: int, select
             "tokens_effective_total": sum(model_totals.get(mid, 0) for mid in other_models),
             "rank": None,
         })
-        for dt in dates:
-            chart_data[dt].setdefault("other", _empty_bucket())
+        if fill_missing_models:
+            for dt in dates:
+                if dt in daily_data:
+                    chart_data[dt].setdefault("other", _empty_bucket())
 
     return {
         "dates": dates,

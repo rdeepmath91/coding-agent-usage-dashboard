@@ -54,6 +54,7 @@ def empty_daily_payload(
         "selected_model_id": None,
         "selected_tool_id": selected_tool_id,
         "selected_tool_label": tool_source_label(selected_tool_id),
+        "date_axis": "observed",
         "error": error_message,
         "interval": interval,
     }
@@ -101,6 +102,18 @@ def overview_token_totals(
 def _opencode_unavailable(snapshot: dict) -> bool:
     overview = (snapshot.get("opencode") or {}).get("overview") or {}
     return bool(overview.get("source_error")) or overview.get("source_available") is False
+
+
+def daily_source_coverage_complete(snapshot: dict, selected_tool_id: str | None) -> bool:
+    """Whether selected daily sources can safely contribute known zero days."""
+    if selected_tool_id in (None, "opencode"):
+        overview = (snapshot.get("opencode") or {}).get("overview") or {}
+        if not overview or overview.get("source_error") or overview.get("source_available") is False:
+            return False
+    if selected_tool_id in (None, "codex"):
+        if (snapshot.get("codex_status") or {}).get("partial"):
+            return False
+    return True
 
 
 def _overview_totals_by_source(snapshot: dict) -> dict[str, dict]:
