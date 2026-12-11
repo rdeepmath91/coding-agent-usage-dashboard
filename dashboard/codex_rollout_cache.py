@@ -16,6 +16,40 @@ MAX_CACHE_BYTES = 128 * 1024 * 1024
 MAX_EVENT_CACHE_BYTES = 4 * 1024 * 1024
 COMMIT_EVERY_WRITES = 32
 _TABLE = "rollout_usage"
+_EVENT_FIELDS = frozenset({"timestamp_ms", "total", "delta", "response_id", "kind"})
+_TOKEN_FIELDS = frozenset({"raw_input_tokens", "output_tokens", "cache_read_tokens"})
+
+
+def _is_usage_fields(value: object) -> bool:
+    if value is None:
+        return True
+    if not isinstance(value, dict) or set(value) != _TOKEN_FIELDS:
+        return False
+    values = value.values()
+    return any(item is not None for item in values) and all(
+        item is None or type(item) is int for item in value.values()
+    )
+
+
+def _is_cached_events(events: object) -> bool:
+    """Check that decoded cache data matches the parser's event contract."""
+    if not isinstance(events, list):
+        return False
+    for event in events:
+        if not isinstance(event, dict) or set(event) != _EVENT_FIELDS:
+            return False
+        timestamp = event["timestamp_ms"]
+        if timestamp is not None and type(timestamp) is not int:
+            return False
+        if event["response_id"] is not None and not isinstance(event["response_id"], str):
+            return False
+        if not isinstance(event["kind"], str):
+            return False
+        if not _is_usage_fields(event["total"]) or not _is_usage_fields(event["delta"]):
+            return False
+        if event["total"] is None and event["delta"] is None:
+            return False
+    return True
 
 
 def _file_signature(path: str) -> tuple[int, int, int, int, int]:
@@ -226,10 +260,10 @@ class CodexRolloutCache:
         if cached is not None and tuple(cached[:5]) == signature:
             try:
                 events = json.loads(cached[5])
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, RecursionError):
                 self._delete(cache_key)
             else:
-                if isinstance(events, list) and all(isinstance(event, dict) for event in events):
+                if _is_cached_events(events):
                     return events
                 self._delete(cache_key)
 
