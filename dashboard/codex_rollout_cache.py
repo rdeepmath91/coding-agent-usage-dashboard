@@ -15,6 +15,8 @@ MAX_CACHE_ENTRIES = 8192
 MAX_CACHE_BYTES = 128 * 1024 * 1024
 MAX_EVENT_CACHE_BYTES = 4 * 1024 * 1024
 COMMIT_EVERY_WRITES = 32
+# Leave timezone-conversion headroom for downstream local datetime formatting.
+MAX_TIMESTAMP_MS = 253_370_764_799_999
 _TABLE = "rollout_usage"
 _EVENT_FIELDS = frozenset({"timestamp_ms", "total", "delta", "response_id", "kind"})
 _TOKEN_FIELDS = frozenset({"raw_input_tokens", "output_tokens", "cache_read_tokens"})
@@ -39,7 +41,9 @@ def _is_cached_events(events: object) -> bool:
         if not isinstance(event, dict) or set(event) != _EVENT_FIELDS:
             return False
         timestamp = event["timestamp_ms"]
-        if timestamp is not None and type(timestamp) is not int:
+        if timestamp is not None and (
+            type(timestamp) is not int or not 0 < timestamp <= MAX_TIMESTAMP_MS
+        ):
             return False
         if event["response_id"] is not None and not isinstance(event["response_id"], str):
             return False

@@ -1722,6 +1722,13 @@ class DashboardApiTests(unittest.TestCase):
                     {**first_event, "response_id": []},
                     *cached_events[1:],
                 ]),
+                json.dumps([
+                    {
+                        **first_event,
+                        "timestamp_ms": dashboard_codex_rollout_cache.MAX_TIMESTAMP_MS + 1,
+                    },
+                    *cached_events[1:],
+                ]),
             ]
 
             for index, events_json in enumerate(invalid_payloads, start=1):
@@ -1807,6 +1814,63 @@ class DashboardApiTests(unittest.TestCase):
         })
         self.assertTrue(dashboard_codex_rollout_cache._is_cached_events(events))
 
+    def test_codex_rollout_parser_skips_oversized_numeric_timestamp_strings(self):
+        self._write_codex_fixture(thread_id="codex-oversized-timestamp-string", events=[])
+        now_ms = int(time.time() * 1000)
+        event = json.loads(self._codex_event_line({
+            "timestamp_ms": now_ms - 60000,
+            "kind": "task_complete",
+            "response_id": "oversized-time",
+            "total": {"input_tokens": 20, "cached_input_tokens": 0, "output_tokens": 3},
+            "delta": {"input_tokens": 20, "cached_input_tokens": 0, "output_tokens": 3},
+        }))
+        event["timestamp"] = "9" * 5000
+        valid_event = self._codex_event_line({
+            "timestamp_ms": now_ms - 30000,
+            "kind": "task_complete",
+            "response_id": "valid-after-oversized-time",
+            "total": {"input_tokens": 80, "cached_input_tokens": 20, "output_tokens": 13},
+            "delta": {"input_tokens": 60, "cached_input_tokens": 20, "output_tokens": 10},
+        })
+        self.codex_rollout_path.write_text(
+            json.dumps(event) + "\n" + valid_event + "\n",
+            encoding="utf-8",
+        )
+
+        events = dashboard_codex._parse_codex_usage_events(str(self.codex_rollout_path))
+
+        self.assertEqual(len(events), 2)
+        self.assertIsNone(events[0]["timestamp_ms"])
+        self.assertIsNotNone(events[1]["timestamp_ms"])
+
+    def test_codex_records_handles_out_of_range_numeric_timestamp_all_time(self):
+        now_ms = int(time.time() * 1000)
+        self._write_codex_fixture(thread_id="codex-out-of-range-timestamp", events=[])
+        event = json.loads(self._codex_event_line({
+            "timestamp_ms": now_ms - 60000,
+            "kind": "task_complete",
+            "response_id": "out-of-range-time",
+            "total": {"input_tokens": 80, "cached_input_tokens": 20, "output_tokens": 13},
+            "delta": {"input_tokens": 80, "cached_input_tokens": 20, "output_tokens": 13},
+        }))
+        event["timestamp"] = 1e300
+        self.codex_rollout_path.write_text(json.dumps(event) + "\n", encoding="utf-8")
+
+        records = dashboard_sources.codex_records(days=None)
+
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["tokens_total"], 73)
+        self.assertEqual(records[0]["date"], records[0]["updated"][:10])
+        conn = sqlite3.connect(dashboard_config.CODEX_ROLLOUT_CACHE_PATH)
+        try:
+            cached_events = json.loads(conn.execute(
+                "SELECT events_json FROM rollout_usage"
+            ).fetchone()[0])
+        finally:
+            conn.close()
+        self.assertIsNone(cached_events[0]["timestamp_ms"])
+        self.assertTrue(dashboard_codex_rollout_cache._is_cached_events(cached_events))
+
     def test_codex_rollout_cache_enforces_entry_and_byte_limits(self):
         cache_path = Path(self.tmpdir.name) / "bounded-rollout-cache.sqlite3"
         rollout_paths = [Path(self.tmpdir.name) / f"cache-entry-{index}.jsonl" for index in range(2)]
@@ -1815,7 +1879,7 @@ class DashboardApiTests(unittest.TestCase):
 
         def events_for(value):
             return [{
-                "timestamp_ms": value,
+                "timestamp_ms": value + 1,
                 "total": {
                     "raw_input_tokens": value,
                     "output_tokens": None,
