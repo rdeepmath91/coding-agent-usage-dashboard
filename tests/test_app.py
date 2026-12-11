@@ -1647,8 +1647,16 @@ class DashboardApiTests(unittest.TestCase):
             "total": {"input_tokens": 80, "cached_input_tokens": 20, "output_tokens": 13},
             "delta": {"input_tokens": 80, "cached_input_tokens": 20, "output_tokens": 13},
         })
+        malformed_key_line = (
+            '{["bad"]:0,"payload":{"type":"task_complete","info":'
+            '{"total_token_usage":{"input_tokens":1,"output_tokens":1}}}}'
+        )
         self.codex_rollout_path.write_text(
-            '{"type":"event_msg","payload":{"total_token_usage":\n' + valid_event + "\n",
+            '{"type":"event_msg","payload":{"total_token_usage":\n'
+            + malformed_key_line
+            + "\n"
+            + valid_event
+            + "\n",
             encoding="utf-8",
         )
 
