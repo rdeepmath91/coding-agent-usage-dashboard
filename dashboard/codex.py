@@ -26,7 +26,7 @@ def _safe_int(value, default: int | None = 0) -> int | None:
         return default
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -46,9 +46,14 @@ def _line_has_usage(line: str) -> bool:
 def _parse_ts_ms(value) -> int | None:
     if value is None:
         return None
+    if isinstance(value, bool):
+        return None
     if isinstance(value, (int, float)):
         # could be seconds or ms
-        v = int(value)
+        try:
+            v = int(value)
+        except (ValueError, OverflowError):
+            return None
         if v > 10_000_000_000:  # already ms
             return v
         if v > 0:
@@ -74,8 +79,16 @@ def _extract_usage(obj: dict, payload: dict) -> tuple[dict | None, dict | None, 
     """Return (cumulative_total, delta, response_id, kind)."""
     if not isinstance(payload, dict):
         payload = {}
-    ptype = payload.get("type") or obj.get("type") or ""
-    response_id = payload.get("response_id") or obj.get("response_id")
+    ptype = payload.get("type")
+    if not isinstance(ptype, str) or not ptype:
+        ptype = obj.get("type")
+    if not isinstance(ptype, str):
+        ptype = ""
+    response_id = payload.get("response_id")
+    if not isinstance(response_id, str) or not response_id:
+        response_id = obj.get("response_id")
+    if not isinstance(response_id, str):
+        response_id = None
 
     # token_usage_record: fixture writes top-level type token_usage_record with payload fields
     if ptype == "token_usage_record" or obj.get("type") == "token_usage_record":

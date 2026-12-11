@@ -1741,16 +1741,95 @@ class DashboardApiTests(unittest.TestCase):
                     self.assertEqual(dashboard_sources.codex_records(days=30), expected)
                     self.assertEqual(parse.call_count, index + 1)
 
+    def test_codex_rollout_parser_normalizes_unhashable_response_id(self):
+        now_ms = int(time.time() * 1000)
+        self._write_codex_fixture(thread_id="codex-cache-invalid-response-id", events=[])
+        self.codex_rollout_path.write_text(
+            self._codex_event_line({
+                "timestamp_ms": now_ms - 60000,
+                "kind": "token_usage_record",
+                "response_id": ["not-a-string"],
+                "total": {"input_tokens": 80, "cached_input_tokens": 20, "output_tokens": 13},
+                "delta": {"input_tokens": 80, "cached_input_tokens": 20, "output_tokens": 13},
+            })
+            + "\n",
+            encoding="utf-8",
+        )
+
+        parser = dashboard_codex._parse_codex_usage_events
+        with mock.patch.object(dashboard_codex, "_parse_codex_usage_events", wraps=parser) as parse:
+            first = dashboard_sources.codex_records(days=30)
+            self.assertEqual(parse.call_count, 1)
+            self.assertEqual(len(first), 1)
+            self.assertEqual(first[0]["tokens_total"], 73)
+            self.assertEqual(dashboard_sources.codex_records(days=30), first)
+            self.assertEqual(parse.call_count, 1)
+
+        conn = sqlite3.connect(dashboard_config.CODEX_ROLLOUT_CACHE_PATH)
+        try:
+            cached_json = conn.execute(
+                "SELECT events_json FROM rollout_usage"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        cached_events = json.loads(cached_json)
+        self.assertIsNone(cached_events[0]["response_id"])
+        self.assertTrue(dashboard_codex_rollout_cache._is_cached_events(cached_events))
+
+    def test_codex_rollout_parser_normalizes_malformed_selected_types(self):
+        self._write_codex_fixture(thread_id="codex-cache-malformed-selected-types", events=[])
+        malformed_event = json.dumps({
+            "timestamp": float("inf"),
+            "type": "event_msg",
+            "payload": {
+                "type": ["not-a-string"],
+                "response_id": ["not-a-string"],
+                "info": {
+                    "total_token_usage": {
+                        "input_tokens": float("inf"),
+                        "output_tokens": 9,
+                    },
+                },
+            },
+        })
+        self.codex_rollout_path.write_text(malformed_event + "\n", encoding="utf-8")
+
+        events = dashboard_codex._parse_codex_usage_events(str(self.codex_rollout_path))
+
+        self.assertEqual(len(events), 1)
+        self.assertIsNone(events[0]["timestamp_ms"])
+        self.assertIsNone(events[0]["response_id"])
+        self.assertEqual(events[0]["kind"], "event_msg")
+        self.assertEqual(events[0]["total"], {
+            "raw_input_tokens": None,
+            "output_tokens": 9,
+            "cache_read_tokens": None,
+        })
+        self.assertTrue(dashboard_codex_rollout_cache._is_cached_events(events))
+
     def test_codex_rollout_cache_enforces_entry_and_byte_limits(self):
         cache_path = Path(self.tmpdir.name) / "bounded-rollout-cache.sqlite3"
         rollout_paths = [Path(self.tmpdir.name) / f"cache-entry-{index}.jsonl" for index in range(2)]
         for path in rollout_paths:
             path.write_text("fixture", encoding="utf-8")
 
+        def events_for(value):
+            return [{
+                "timestamp_ms": value,
+                "total": {
+                    "raw_input_tokens": value,
+                    "output_tokens": None,
+                    "cache_read_tokens": None,
+                },
+                "delta": None,
+                "response_id": None,
+                "kind": "fixture",
+            }]
+
         with mock.patch.object(dashboard_codex_rollout_cache, "MAX_CACHE_ENTRIES", 1):
             with dashboard_codex_rollout_cache.CodexRolloutCache(cache_path) as cache:
                 for index, path in enumerate(rollout_paths):
-                    cache.get_or_parse(path, lambda _path, value=index: [{"value": value}])
+                    cache.get_or_parse(path, lambda _path, value=index: events_for(value))
 
         conn = sqlite3.connect(cache_path)
         try:
@@ -1765,8 +1844,8 @@ class DashboardApiTests(unittest.TestCase):
                 first_cache = dashboard_codex_rollout_cache.CodexRolloutCache(concurrent_cache_path)
                 second_cache = dashboard_codex_rollout_cache.CodexRolloutCache(concurrent_cache_path)
                 try:
-                    first_cache.get_or_parse(rollout_paths[0], lambda _path: [{"value": "first"}])
-                    second_cache.get_or_parse(rollout_paths[1], lambda _path: [{"value": "second"}])
+                    first_cache.get_or_parse(rollout_paths[0], lambda _path: events_for(1))
+                    second_cache.get_or_parse(rollout_paths[1], lambda _path: events_for(2))
                 finally:
                     first_cache.close()
                     second_cache.close()
@@ -1778,11 +1857,12 @@ class DashboardApiTests(unittest.TestCase):
         self.assertEqual(concurrent_entry_count, 1)
 
         byte_cache_path = Path(self.tmpdir.name) / "bounded-byte-cache.sqlite3"
+        single_entry_bytes = len(json.dumps(events_for(0), separators=(",", ":")))
         with mock.patch.object(dashboard_codex_rollout_cache, "MAX_CACHE_ENTRIES", 10):
-            with mock.patch.object(dashboard_codex_rollout_cache, "MAX_CACHE_BYTES", 20):
+            with mock.patch.object(dashboard_codex_rollout_cache, "MAX_CACHE_BYTES", single_entry_bytes):
                 with dashboard_codex_rollout_cache.CodexRolloutCache(byte_cache_path) as cache:
                     for index, path in enumerate(rollout_paths):
-                        cache.get_or_parse(path, lambda _path, value=index: [{"value": value}])
+                        cache.get_or_parse(path, lambda _path, value=index: events_for(value))
         conn = sqlite3.connect(byte_cache_path)
         try:
             byte_count, entry_count = conn.execute(
@@ -1790,13 +1870,13 @@ class DashboardApiTests(unittest.TestCase):
             ).fetchone()
         finally:
             conn.close()
-        self.assertLessEqual(byte_count, 20)
+        self.assertLessEqual(byte_count, single_entry_bytes)
         self.assertEqual(entry_count, 1)
 
         oversized_cache_path = Path(self.tmpdir.name) / "oversized-rollout-cache.sqlite3"
         with mock.patch.object(dashboard_codex_rollout_cache, "MAX_EVENT_CACHE_BYTES", 1):
             with dashboard_codex_rollout_cache.CodexRolloutCache(oversized_cache_path) as cache:
-                cache.get_or_parse(rollout_paths[0], lambda _path: [{"value": "too large"}])
+                cache.get_or_parse(rollout_paths[0], lambda _path: events_for(0))
         conn = sqlite3.connect(oversized_cache_path)
         try:
             oversized_count = conn.execute("SELECT COUNT(*) FROM rollout_usage").fetchone()[0]
@@ -1814,6 +1894,23 @@ class DashboardApiTests(unittest.TestCase):
             events = cache.get_or_parse(rollout_path, lambda _path: [{"timestamp_ms": 123}])
 
         self.assertEqual(events, [{"timestamp_ms": 123}])
+
+    def test_codex_rollout_cache_does_not_store_invalid_fresh_events(self):
+        cache_path = Path(self.tmpdir.name) / "invalid-fresh-events.sqlite3"
+        rollout_path = Path(self.tmpdir.name) / "invalid-fresh-events.jsonl"
+        rollout_path.write_text("fixture", encoding="utf-8")
+        invalid_events = [{"timestamp_ms": 123}]
+
+        with dashboard_codex_rollout_cache.CodexRolloutCache(cache_path) as cache:
+            result = cache.get_or_parse(rollout_path, lambda _path: invalid_events)
+
+        self.assertEqual(result, invalid_events)
+        conn = sqlite3.connect(cache_path)
+        try:
+            cached_count = conn.execute("SELECT COUNT(*) FROM rollout_usage").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(cached_count, 0)
 
     @staticmethod
     def _codex_timestamp(timestamp_ms: int) -> str:
