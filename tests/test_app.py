@@ -17,7 +17,7 @@ import os
 import threading
 from dashboard import pricing as dashboard_pricing
 from dashboard import sources as dashboard_sources
-from dashboard.daily import build_daily_from_model_records
+from dashboard.daily import build_daily_from_model_records, calendar_daily_dates
 from dashboard.breakdown import build_snapshot_harness_model_breakdown
 from dashboard import intervals as dashboard_intervals
 import dashboard.snapshot as dashboard_snapshot
@@ -278,6 +278,14 @@ class DashboardApiTests(unittest.TestCase):
             self.cursor_fixture_state_path.unlink()
         dashboard_snapshot.clear_dashboard_snapshot_cache()
         self.client = dashboard_app.app.test_client()
+
+    def _daily_payload_for_snapshot(self, snapshot, records, query):
+        with mock.patch.object(dashboard_app, "simulate_enabled", return_value=False), \
+                mock.patch.object(dashboard_app, "load_dashboard_snapshot", return_value=snapshot), \
+                mock.patch.object(dashboard_app, "daily_records_for_tool", return_value=(records, None)):
+            response = self.client.get(f"/api/daily?{query}")
+        self.assertEqual(response.status_code, 200)
+        return response.get_json()
 
     def test_overview_exposes_tool_source_metadata(self):
         response = self.client.get('/api/overview?days=30')
@@ -1288,6 +1296,152 @@ class DashboardApiTests(unittest.TestCase):
         self.assertEqual(missing['other_count'], 0)
         self.assertNotIn('other', missing['data']['2026-01-02'])
 
+    def test_daily_api_adds_bounded_calendar_dates_without_dense_model_buckets(self):
+        def row(day, model, total):
+            return {
+                'date': day,
+                'chart_model_id': f'p/{model}',
+                'label': model,
+                'model_id': model,
+                'provider': 'p',
+                'sessions': 1,
+                'messages': 1,
+                'tokens_input': total,
+                'tokens_output': 0,
+                'tokens_total': total,
+                'cache_read': 0,
+                'cache_write': 0,
+            }
+
+        rows = [
+            row('2026-01-01', 'a', 100),
+            row('2026-01-01', 'b', 80),
+            row('2026-01-01', 'c', 60),
+            row('2026-01-01', 'd', 40),
+            row('2026-01-03', 'a', 5),
+        ]
+        snapshot = {
+            'opencode': {'overview': {'source_available': True}},
+            'codex_status': {'partial': False},
+        }
+
+        payload = self._daily_payload_for_snapshot(
+            snapshot,
+            rows,
+            'from=2026-01-01&to=2026-01-03&top_n=3',
+        )
+
+        self.assertEqual(payload['date_axis'], 'calendar')
+        self.assertEqual(payload['dates'], ['2026-01-01', '2026-01-02', '2026-01-03'])
+        self.assertEqual(payload['data']['2026-01-02'], {})
+        self.assertEqual(payload['data']['2026-01-01']['other']['tokens_total'], 40)
+
+        all_time = self._daily_payload_for_snapshot(snapshot, rows, 'days=all&top_n=3')
+        self.assertEqual(all_time['date_axis'], 'calendar')
+        self.assertEqual(all_time['dates'], ['2026-01-01', '2026-01-02', '2026-01-03'])
+        self.assertEqual(all_time['data']['2026-01-02'], {})
+
+    def test_daily_api_includes_empty_calendar_days_for_complete_fixture(self):
+        snapshot = {
+            'opencode': {'overview': {'source_available': True}},
+            'codex_status': {'partial': False},
+        }
+        payload = self._daily_payload_for_snapshot(
+            snapshot,
+            [],
+            'from=2026-01-01&to=2026-01-03',
+        )
+
+        self.assertEqual(payload['date_axis'], 'calendar')
+        self.assertEqual(payload['dates'], ['2026-01-01', '2026-01-02', '2026-01-03'])
+        self.assertEqual(payload['models'], [])
+        self.assertEqual(payload['data'], {
+            '2026-01-01': {},
+            '2026-01-02': {},
+            '2026-01-03': {},
+        })
+        all_time = self._daily_payload_for_snapshot(snapshot, [], 'days=all')
+        self.assertEqual(all_time['date_axis'], 'observed')
+        self.assertEqual(all_time['dates'], [])
+
+    def test_daily_api_keeps_incomplete_calendar_cells_unknown(self):
+        rows = [{
+            'date': '2026-01-01',
+            'chart_model_id': 'p/a',
+            'label': 'a',
+            'model_id': 'a',
+            'provider': 'p',
+            'sessions': 1,
+            'messages': 1,
+            'tokens_input': 100,
+            'tokens_output': 0,
+            'tokens_total': 100,
+            'cache_read': 0,
+            'cache_write': 0,
+        }, {
+            'date': '2026-01-01',
+            'chart_model_id': 'p/b',
+            'label': 'b',
+            'model_id': 'b',
+            'provider': 'p',
+            'sessions': 1,
+            'messages': 1,
+            'tokens_input': 25,
+            'tokens_output': 0,
+            'tokens_total': 25,
+            'cache_read': 0,
+            'cache_write': 0,
+        }, {
+            'date': '2026-01-03',
+            'chart_model_id': 'p/a',
+            'label': 'a',
+            'model_id': 'a',
+            'provider': 'p',
+            'sessions': 1,
+            'messages': 1,
+            'tokens_input': 50,
+            'tokens_output': 0,
+            'tokens_total': 50,
+            'cache_read': 0,
+            'cache_write': 0,
+        }]
+        query = 'from=2026-01-01&to=2026-01-03'
+
+        for snapshot in (
+            {
+                'opencode': {'overview': {'source_available': True}},
+                'codex_status': {'partial': True},
+            },
+            {
+                'opencode': {'overview': {'source_available': False}},
+                'codex_status': {'partial': False},
+            },
+        ):
+            with self.subTest(snapshot=snapshot):
+                payload = self._daily_payload_for_snapshot(snapshot, rows, query)
+                self.assertEqual(payload['date_axis'], 'calendar_partial')
+                self.assertEqual(payload['dates'], ['2026-01-01', '2026-01-02', '2026-01-03'])
+                self.assertEqual(payload['data']['2026-01-02'], {})
+                self.assertNotIn('p/b', payload['data']['2026-01-03'])
+
+        selected_opencode = self._daily_payload_for_snapshot(
+            {
+                'opencode': {'overview': {'source_available': True}},
+                'codex_status': {'partial': True},
+            },
+            rows,
+            f'{query}&tool_id=opencode',
+        )
+        self.assertEqual(selected_opencode['date_axis'], 'calendar')
+        self.assertEqual(selected_opencode['dates'], ['2026-01-01', '2026-01-02', '2026-01-03'])
+        self.assertEqual(selected_opencode['data']['2026-01-03']['p/b']['tokens_total'], 0)
+
+    def test_daily_calendar_axis_rejects_ranges_over_ten_years(self):
+        self.assertIsNone(calendar_daily_dates(
+            datetime.date(2000, 1, 1),
+            datetime.date(2011, 1, 1),
+        ))
+
     def test_daily_ordering_uses_effective_tokens(self):
         payload = build_daily_from_model_records([
             {
@@ -1473,7 +1627,10 @@ class DashboardApiTests(unittest.TestCase):
         daily = self.client.get('/api/daily?days=30&tool_id=codex').get_json()
         self.assertEqual(daily['selected_tool_id'], 'codex')
         self.assertEqual(daily['models'][0]['id'], 'openai/gpt-5.5')
-        first_day = daily['dates'][0]
+        first_day = next(
+            day for day in daily['dates']
+            if daily['data'][day].get('openai/gpt-5.5', {}).get('tokens_total')
+        )
         self.assertEqual(daily['data'][first_day]['openai/gpt-5.5']['tokens_total'], 1325)
         self.assertEqual(daily['data'][first_day]['openai/gpt-5.5']['tokens_effective_total'], 1725)
 
@@ -1798,10 +1955,21 @@ class DashboardApiTests(unittest.TestCase):
         self.assertEqual(models[0]['tokens_total'], 1325)
 
         daily = self.client.get('/api/daily?days=30&tool_id=codex').get_json()
-        self.assertEqual(len(daily['dates']), 2)
+        self.assertEqual(daily['dates'][0], daily['interval']['start'])
+        self.assertEqual(daily['dates'][-1], daily['interval']['end'])
+        expected_date_count = (
+            datetime.date.fromisoformat(daily['interval']['end'])
+            - datetime.date.fromisoformat(daily['interval']['start'])
+        ).days + 1
+        self.assertEqual(len(daily['dates']), expected_date_count)
+        active_dates = [
+            date for date in daily['dates']
+            if daily['data'][date].get('openai/gpt-5.5', {}).get('tokens_total')
+        ]
+        self.assertEqual(len(active_dates), 2)
         self.assertEqual(sum(
             daily['data'][date]['openai/gpt-5.5']['tokens_total']
-            for date in daily['dates']
+            for date in active_dates
         ), 1325)
 
     def test_codex_records_support_older_state_without_preview_column(self):
@@ -2005,7 +2173,10 @@ class DashboardApiTests(unittest.TestCase):
         daily = self.client.get('/api/daily?days=30&tool_id=cursor').get_json()
         self.assertEqual(daily['selected_tool_id'], 'cursor')
         self.assertEqual(daily['models'][0]['id'], 'cursor/model-unavailable')
-        first_day = daily['dates'][0]
+        first_day = next(
+            day for day in daily['dates']
+            if daily['data'][day].get('cursor/model-unavailable', {}).get('tokens_total')
+        )
         self.assertEqual(daily['data'][first_day]['cursor/model-unavailable']['tokens_total'], 2500)
 
         history = self.client.get('/api/usage-history?limit=20').get_json()
@@ -2133,7 +2304,10 @@ class DashboardApiTests(unittest.TestCase):
         daily = self.client.get('/api/daily?days=30&tool_id=hermes').get_json()
         self.assertEqual(daily['selected_tool_id'], 'hermes')
         self.assertEqual(daily['models'][0]['id'], 'openai-codex/gpt-5.5')
-        first_day = daily['dates'][0]
+        first_day = next(
+            day for day in daily['dates']
+            if daily['data'][day].get('openai-codex/gpt-5.5', {}).get('tokens_total')
+        )
         self.assertEqual(daily['data'][first_day]['openai-codex/gpt-5.5']['tokens_total'], 2500)
         self.assertEqual(daily['data'][first_day]['openai-codex/gpt-5.5']['tokens_effective_total'], 10625)
         self.assertEqual(daily['data'][first_day]['openai-codex/gpt-5.5']['cache_write'], 125)
@@ -2872,6 +3046,7 @@ console.log(simulateQuerySuffix());
 
         daily = self.client.get('/api/daily?simulate=1&days=31&top_n=4').get_json()
         self.assertEqual(len(daily['dates']), 31)
+        self.assertEqual(daily['date_axis'], 'calendar')
         self.assertLessEqual(len(daily['models']), 5)
         codex_daily = self.client.get('/api/daily?simulate=1&days=31&tool_id=codex').get_json()
         self.assertEqual(codex_daily['selected_tool_id'], 'codex')

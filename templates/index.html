@@ -2253,6 +2253,7 @@ async function loadDaily(refreshId = rangeRefreshId, query = rangeQuery()) {
       selected_model_id: null,
       selected_tool_id: null,
       selected_tool_label: null,
+      date_axis: 'observed',
       error: null,
     };
 
@@ -2278,6 +2279,14 @@ async function loadDaily(refreshId = rangeRefreshId, query = rangeQuery()) {
       : selectedChartToolId
       ? `Source focus: ${selectedChartToolLabel || selectedChartToolId} · click Clear filter to restore all sources`
       : `Daily volume includes cached input (top ${safeData.top_n} models by effective volume) · ${safeData.other_count || 0} long-tail models grouped as Other`;
+    if (!safeData.error && !(selectedChartToolId && !safeData.models.length)) {
+      const axisNote = safeData.date_axis === 'calendar'
+        ? ' · inactive days shown as zero'
+        : safeData.date_axis === 'calendar_partial'
+        ? ' · source data is partial; missing days are unknown'
+        : ' · only dates with records shown for this range';
+      document.getElementById('chart-note').textContent += axisNote;
+    }
   } catch(e) {
     if (!isCurrentRangeRefresh(refreshId) || requestId !== dailyRequestId) return;
     console.error('daily', e);
@@ -2451,7 +2460,11 @@ function renderChart(data) {
   const datasets = data.models.map(m => ({
     label: m.label,
     modelId: m.id,
-    data: data.dates.map(dt => (data.data[dt]?.[m.id]?.tokens_effective_total ?? data.data[dt]?.[m.id]?.tokens_total ?? 0)),
+    data: data.dates.map(dt => {
+      const value = data.data[dt]?.[m.id];
+      if (!value) return data.date_axis === 'calendar' ? 0 : null;
+      return value.tokens_effective_total ?? value.tokens_total ?? 0;
+    }),
     backgroundColor: m.color,
     borderColor: m.color,
     borderWidth: m.id === 'other' ? 1 : 0,
@@ -2481,7 +2494,11 @@ function renderChart(data) {
             font: { family: "'JetBrains Mono', monospace", size: 11 },
             maxRotation: 0,
             callback: function(value, index) {
-              return index % 3 === 0 ? this.getLabelForValue(value) : '';
+              const label = this.getLabelForValue(value);
+              if (data.dates.length > 90) {
+                return index === 0 || String(label).endsWith('-01') ? label : '';
+              }
+              return index % 3 === 0 ? label : '';
             },
           },
           border: { display: false },

@@ -14,7 +14,7 @@ from dashboard.config import (
     KNOWN_TOOL_IDS,
     tool_source_label,
 )
-from dashboard.daily import OTHER_CHART_COLOR, build_daily_from_model_records
+from dashboard.daily import OTHER_CHART_COLOR, build_daily_from_model_records, calendar_daily_dates
 from dashboard.breakdown import build_harness_model_breakdown, build_snapshot_harness_model_breakdown, enrich_model_row
 from dashboard.intervals import IntervalError, parse_days_value, parse_interval
 from dashboard.pricing import QUALITATIVE_COLORS, chart_color
@@ -25,6 +25,7 @@ from dashboard.source_payloads import (
     build_history_payload,
     build_models_payload,
     build_overview_payload,
+    daily_source_coverage_complete,
     daily_records_for_tool,
     empty_daily_payload,
 )
@@ -342,6 +343,7 @@ def api_daily():
                 "selected_model_id": None,
                 "selected_tool_id": None,
                 "selected_tool_label": None,
+                "date_axis": "observed",
                 "interval": interval_metadata,
             }),
             400,
@@ -471,6 +473,7 @@ def api_daily():
             "selected_model_id": selected_model_id if selected_model_id in active_models else None,
             "selected_tool_id": selected_tool_id,
             "selected_tool_label": tool_source_label(selected_tool_id),
+            "date_axis": "calendar",
             "interval": interval_metadata,
         })
     snapshot = load_dashboard_snapshot(interval.days, interval.start_ms, interval.end_ms)
@@ -483,7 +486,28 @@ def api_daily():
             interval=interval_metadata,
         )
     profile_endpoint("api_daily", started)
-    payload = build_daily_from_model_records(records, top_n, selected_model_id, selected_tool_id)
+    source_coverage_complete = daily_source_coverage_complete(snapshot, selected_tool_id)
+    start_date = interval.start_date
+    end_date = interval.end_date
+    if start_date is None or end_date is None:
+        observed_dates = [datetime.date.fromisoformat(row["date"]) for row in records]
+        if observed_dates:
+            start_date = min(observed_dates)
+            end_date = max(observed_dates)
+    date_axis = calendar_daily_dates(start_date, end_date)
+    payload = build_daily_from_model_records(
+        records,
+        top_n,
+        selected_model_id,
+        selected_tool_id,
+        date_axis=date_axis,
+        fill_missing_models=source_coverage_complete,
+    )
+    payload["date_axis"] = (
+        "observed" if date_axis is None
+        else "calendar" if source_coverage_complete
+        else "calendar_partial"
+    )
     payload["interval"] = interval_metadata
     return jsonify(payload)
 
