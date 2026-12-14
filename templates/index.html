@@ -70,6 +70,12 @@
 
   .sidebar .logo span { color: var(--text-tertiary); font-weight: 400; }
 
+  .sidebar-nav {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
   .nav-item {
     display: flex;
     align-items: center;
@@ -94,6 +100,13 @@
     background: var(--accent);
     border-radius: 2px;
   }
+  .nav-item:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    z-index: 1;
+  }
+
+  .mobile-nav { display: none; }
 
   .main-area {
     flex: 1;
@@ -975,7 +988,36 @@
   @media (max-width: 800px) {
     .app-layout { display: block; }
     .sidebar { display: none; }
-    .main-area { padding: 24px 16px; }
+    .main-area { padding: 24px 16px calc(80px + env(safe-area-inset-bottom)); }
+    .mobile-nav {
+      position: fixed;
+      inset-inline: 0;
+      bottom: 0;
+      z-index: 20;
+      display: flex;
+      gap: 2px;
+      padding: 6px max(4px, env(safe-area-inset-right)) calc(6px + env(safe-area-inset-bottom)) max(4px, env(safe-area-inset-left));
+      background: var(--bg-secondary);
+      border-top: 1px solid var(--border);
+    }
+    .mobile-nav .nav-item {
+      flex: 1 1 0;
+      min-width: 0;
+      justify-content: center;
+      gap: 4px;
+      padding: 9px 2px;
+      font-size: 11px;
+      line-height: 1.2;
+      white-space: nowrap;
+    }
+    .mobile-nav .nav-item.active::before {
+      left: 16px;
+      right: 16px;
+      top: auto;
+      bottom: 2px;
+      width: auto;
+      height: 2px;
+    }
     .app-update-button { width: 100%; }
     .usage-summary { grid-template-columns: 1fr; gap: 10px; }
     .usage-summary-eyebrow { border-right: 0; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
@@ -998,11 +1040,20 @@
   <!-- Sidebar -->
   <aside class="sidebar">
     <div class="logo">coding agent <span>usage</span></div>
-    <a href="#cost" class="nav-item active" data-nav="cost">☤ Overview</a>
-    <a href="#models" class="nav-item" data-nav="models">◇ Models</a>
-    <a href="#usage" class="nav-item" data-nav="usage">◆ Usage</a>
-    <a href="/settings" class="nav-item">⚙ Settings</a>
+    <nav class="sidebar-nav" aria-label="Primary navigation">
+      <a href="#cost" class="nav-item active" data-nav="cost" aria-current="location"><span aria-hidden="true">☤</span><span>Overview</span></a>
+      <a href="#models" class="nav-item" data-nav="models"><span aria-hidden="true">◇</span><span>Models</span></a>
+      <a href="#usage" class="nav-item" data-nav="usage"><span aria-hidden="true">◆</span><span>Usage</span></a>
+      <a href="/settings" class="nav-item"><span aria-hidden="true">⚙</span><span>Settings</span></a>
+    </nav>
   </aside>
+
+  <nav class="mobile-nav" aria-label="Primary navigation">
+    <a href="#cost" class="nav-item active" data-nav="cost" aria-current="location"><span aria-hidden="true">☤</span><span>Overview</span></a>
+    <a href="#models" class="nav-item" data-nav="models"><span aria-hidden="true">◇</span><span>Models</span></a>
+    <a href="#usage" class="nav-item" data-nav="usage"><span aria-hidden="true">◆</span><span>Usage</span></a>
+    <a href="/settings" class="nav-item"><span aria-hidden="true">⚙</span><span>Settings</span></a>
+  </nav>
 
   <!-- Main -->
   <main class="main-area">
@@ -2660,12 +2711,18 @@ async function loadHistory(refreshId = rangeRefreshId, query = rangeQuery()) {
   }
 }
 
-// ── Sidebar section navigation ──────────────────────────────────────────────
-document.querySelectorAll('.nav-item[data-nav]').forEach(link => {
-  link.addEventListener('click', () => {
-    document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
-    link.classList.add('active');
+// ── Section navigation ──────────────────────────────────────────────────────
+function setActiveSectionNav(id) {
+  document.querySelectorAll('.nav-item[data-nav]').forEach(link => {
+    const active = link.dataset.nav === id;
+    link.classList.toggle('active', active);
+    if (active) link.setAttribute('aria-current', 'location');
+    else link.removeAttribute('aria-current');
   });
+}
+
+document.querySelectorAll('.nav-item[data-nav]').forEach(link => {
+  link.addEventListener('click', () => setActiveSectionNav(link.dataset.nav));
 });
 
 const sectionObserver = new IntersectionObserver(entries => {
@@ -2674,9 +2731,7 @@ const sectionObserver = new IntersectionObserver(entries => {
     .sort((a, b) => b.intersectionRatio - a.intersectionRatio)[0];
   if (!visible) return;
   const id = visible.target.id;
-  document.querySelectorAll('.nav-item[data-nav]').forEach(n => {
-    n.classList.toggle('active', n.dataset.nav === id);
-  });
+  setActiveSectionNav(id);
 }, { threshold: [0.2, 0.5, 0.8] });
 
 document.querySelectorAll('section[id]').forEach(s => sectionObserver.observe(s));
