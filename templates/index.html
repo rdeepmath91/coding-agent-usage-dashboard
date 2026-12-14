@@ -2725,16 +2725,29 @@ document.querySelectorAll('.nav-item[data-nav]').forEach(link => {
   link.addEventListener('click', () => setActiveSectionNav(link.dataset.nav));
 });
 
-const sectionObserver = new IntersectionObserver(entries => {
-  const visible = entries
-    .filter(e => e.isIntersecting)
-    .sort((a, b) => b.intersectionRatio - a.intersectionRatio)[0];
-  if (!visible) return;
-  const id = visible.target.id;
-  setActiveSectionNav(id);
-}, { threshold: [0.2, 0.5, 0.8] });
+const navSectionIds = new Set(
+  [...document.querySelectorAll('.nav-item[data-nav]')].map(link => link.dataset.nav)
+);
+const navSections = [...navSectionIds]
+  .map(id => document.getElementById(id))
+  .filter(Boolean);
+let navScrollFrame = null;
 
-document.querySelectorAll('section[id]').forEach(s => sectionObserver.observe(s));
+function updateActiveSectionNavFromViewport() {
+  if (navScrollFrame !== null) return;
+  navScrollFrame = requestAnimationFrame(() => {
+    navScrollFrame = null;
+    const activeSection = navSections
+      .map(section => ({ section, top: section.getBoundingClientRect().top }))
+      .filter(item => item.top <= 120)
+      .sort((a, b) => b.top - a.top)[0]?.section || navSections[0];
+    if (activeSection) setActiveSectionNav(activeSection.id);
+  });
+}
+
+window.addEventListener('scroll', updateActiveSectionNavFromViewport, { passive: true });
+window.addEventListener('resize', updateActiveSectionNavFromViewport);
+updateActiveSectionNavFromViewport();
 
 document.addEventListener('click', event => {
   if (!event.target.closest('.meta-info-wrap')) {
