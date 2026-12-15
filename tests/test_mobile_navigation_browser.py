@@ -430,6 +430,13 @@ class MobileNavigationBrowserTests(unittest.TestCase):
                             '{nav_selector} [data-nav="models"]'
                         )?.getAttribute('aria-current') === 'location'"""
                     )
+                    page.go_forward()
+                    page.wait_for_url("**#usage")
+                    page.wait_for_function(
+                        f"""() => document.querySelector(
+                            '{nav_selector} [data-nav="usage"]'
+                        )?.getAttribute('aria-current') === 'location'"""
+                    )
                     self.save_viewport_screenshot(
                         page,
                         f"{('mobile' if mobile else 'desktop')}-{width}-models-empty-pointer",
@@ -445,6 +452,9 @@ class MobileNavigationBrowserTests(unittest.TestCase):
                         f"""() => document.querySelector(
                             '{nav_selector} [data-nav="usage"]'
                         )?.getAttribute('aria-current') === 'location'"""
+                    )
+                    self.assertIsNone(
+                        page.evaluate("explicitlySelectedNavSectionId")
                     )
 
                 finally:
