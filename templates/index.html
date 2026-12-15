@@ -986,6 +986,7 @@
   }
 
   @media (max-width: 800px) {
+    html { scroll-padding-bottom: calc(80px + env(safe-area-inset-bottom)); }
     .app-layout { display: block; }
     .sidebar { display: none; }
     .main-area { padding: 24px 16px calc(80px + env(safe-area-inset-bottom)); }
@@ -2721,8 +2722,13 @@ function setActiveSectionNav(id) {
   });
 }
 
+let explicitlySelectedNavSectionId = null;
+
 document.querySelectorAll('.nav-item[data-nav]').forEach(link => {
-  link.addEventListener('click', () => setActiveSectionNav(link.dataset.nav));
+  link.addEventListener('click', () => {
+    explicitlySelectedNavSectionId = link.dataset.nav;
+    setActiveSectionNav(link.dataset.nav);
+  });
 });
 
 const navSectionIds = new Set(
@@ -2732,6 +2738,21 @@ const navSections = [...navSectionIds]
   .map(id => document.getElementById(id))
   .filter(Boolean);
 let navScrollFrame = null;
+
+function clearExplicitNavSelection(event) {
+  if (event?.type === 'pointerdown' && event.target.closest('.nav-item[data-nav]')) return;
+  explicitlySelectedNavSectionId = null;
+  updateActiveSectionNavFromViewport();
+}
+
+window.addEventListener('wheel', clearExplicitNavSelection, { passive: true });
+window.addEventListener('touchstart', clearExplicitNavSelection, { passive: true });
+window.addEventListener('pointerdown', clearExplicitNavSelection, { passive: true });
+document.addEventListener('keydown', event => {
+  if (['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', 'Home', 'End', ' ', 'Spacebar'].includes(event.key)) {
+    clearExplicitNavSelection();
+  }
+});
 
 function updateActiveSectionNavFromViewport() {
   if (navScrollFrame !== null) return;
@@ -2747,8 +2768,13 @@ function updateActiveSectionNavFromViewport() {
     const atDocumentBottom = window.scrollY > 0
       && window.scrollY + window.innerHeight
         >= document.documentElement.scrollHeight - 1;
+    const explicitlySelectedSection = sectionPositions.find(
+      item => item.section.id === explicitlySelectedNavSectionId
+        && item.bottom > 0
+        && item.top < window.innerHeight
+    )?.section;
     const activeSection = (atDocumentBottom
-      ? visibleSections.slice(-1)[0]?.section
+      ? explicitlySelectedSection || visibleSections.slice(-1)[0]?.section
       : null)
       || sectionPositions
         .filter(item => item.top <= 120 && item.bottom > 120)

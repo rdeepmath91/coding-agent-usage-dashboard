@@ -38,7 +38,12 @@ class MobileNavigationBrowserTests(unittest.TestCase):
         page.screenshot(path=str(screenshot_path), animations="disabled")
 
     def open_page(
-        self, width: int, *, mobile: bool = True, empty_history: bool = False
+        self,
+        width: int,
+        *,
+        mobile: bool = True,
+        empty_history: bool = False,
+        empty_models: bool = False,
     ):
         context = self.browser.new_context(
             viewport={"width": width, "height": 844},
@@ -51,6 +56,15 @@ class MobileNavigationBrowserTests(unittest.TestCase):
         if empty_history:
             page.route(
                 "**/api/usage-history*",
+                lambda route: route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body="[]",
+                ),
+            )
+        if empty_models:
+            page.route(
+                "**/api/models*",
                 lambda route: route.fulfill(
                     status=200,
                     content_type="application/json",
@@ -85,17 +99,19 @@ class MobileNavigationBrowserTests(unittest.TestCase):
         )
         self.assertLessEqual(metrics["scrollWidth"], width, metrics)
 
-    def assert_section_destination(self, page, section_id: str):
+    def assert_section_destination(
+        self, page, section_id: str, nav_selector: str = "nav.mobile-nav"
+    ):
         page.wait_for_url(f"**#{section_id}")
         page.wait_for_function(
-            """id => {
+            """({id, navSelector}) => {
                 const section = document.getElementById(id);
-                const link = document.querySelector(`.mobile-nav [data-nav="${id}"]`);
+                const link = document.querySelector(`${navSelector} [data-nav="${id}"]`);
                 if (!section || link?.getAttribute('aria-current') !== 'location') return false;
                 const rect = section.getBoundingClientRect();
                 return rect.top <= 160 && rect.bottom > 0;
             }""",
-            arg=section_id,
+            arg={"id": section_id, "navSelector": nav_selector},
         )
 
     def test_mobile_navigation_has_named_links_with_visible_hit_areas(self):
@@ -218,68 +234,206 @@ class MobileNavigationBrowserTests(unittest.TestCase):
             ("#usage", "Usage", "usage"),
             ("/settings", "Settings", None),
         )
-        context, page = self.open_page(320)
-        try:
-            for tab_count, (href, label, section_id) in enumerate(destinations, start=1):
-                if tab_count > 1:
-                    response = page.goto(
-                        f"{self.base_url}/?simulate=1", wait_until="networkidle"
+        for width in (320, 390):
+            context, page = self.open_page(width)
+            try:
+                for tab_count, (href, label, section_id) in enumerate(destinations, start=1):
+                    if tab_count > 1:
+                        response = page.goto(
+                            f"{self.base_url}/?simulate=1", wait_until="networkidle"
+                        )
+                        self.assertIsNotNone(response)
+                        self.assertEqual(response.status, 200)
+                    for _ in range(tab_count):
+                        page.keyboard.press("Tab")
+                    link = page.locator("nav.mobile-nav").get_by_role(
+                        "link", name=label, exact=True
                     )
-                    self.assertIsNotNone(response)
-                    self.assertEqual(response.status, 200)
-                for _ in range(tab_count):
-                    page.keyboard.press("Tab")
-                link = page.locator("nav.mobile-nav").get_by_role(
-                    "link", name=label, exact=True
-                )
-                self.assertTrue(link.evaluate("element => element === document.activeElement"))
-                focus = page.evaluate(
-                    """() => {
-                        const style = getComputedStyle(document.activeElement);
-                        return {
-                            width: parseFloat(style.outlineWidth),
-                            style: style.outlineStyle,
-                            color: style.outlineColor,
-                        };
-                    }"""
-                )
-                self.assertGreaterEqual(focus["width"], 2)
-                self.assertEqual(focus["style"], "solid")
-                self.assertNotIn("0, 0, 0, 0", focus["color"])
-                self.assertEqual(link.get_attribute("href"), href)
-                page.keyboard.press("Enter")
-                if section_id:
-                    self.assert_section_destination(page, section_id)
-                    self.assert_mobile_page_has_no_horizontal_overflow(page, 320)
-                else:
-                    page.wait_for_url("**/settings")
-                    self.assertEqual(
-                        page.get_by_role("heading", level=1).inner_text(),
-                        "Settings",
+                    self.assertTrue(link.evaluate("element => element === document.activeElement"))
+                    focus = page.evaluate(
+                        """() => {
+                            const style = getComputedStyle(document.activeElement);
+                            return {
+                                width: parseFloat(style.outlineWidth),
+                                style: style.outlineStyle,
+                                color: style.outlineColor,
+                            };
+                        }"""
                     )
-                self.save_viewport_screenshot(
-                    page, f"mobile-320-{label.lower()}-keyboard"
-                )
-        finally:
-            context.close()
+                    self.assertGreaterEqual(focus["width"], 2)
+                    self.assertEqual(focus["style"], "solid")
+                    self.assertNotIn("0, 0, 0, 0", focus["color"])
+                    self.assertEqual(link.get_attribute("href"), href)
+                    page.keyboard.press("Enter")
+                    if section_id:
+                        self.assert_section_destination(page, section_id)
+                        self.assert_mobile_page_has_no_horizontal_overflow(page, width)
+                    else:
+                        page.wait_for_url("**/settings")
+                        self.assertEqual(
+                            page.get_by_role("heading", level=1).inner_text(),
+                            "Settings",
+                        )
+                    self.save_viewport_screenshot(
+                        page, f"mobile-{width}-{label.lower()}-keyboard"
+                    )
+            finally:
+                context.close()
 
-    def test_desktop_sidebar_navigation_remains_available(self):
-        context, page = self.open_page(1280, mobile=False)
-        try:
-            self.assertTrue(page.locator("nav.sidebar-nav").is_visible())
-            self.assertFalse(page.locator("nav.mobile-nav").is_visible())
-            page.locator("nav.sidebar-nav").get_by_role(
-                "link", name="Usage", exact=True
-            ).click()
-            page.wait_for_url("**#usage")
-            page.wait_for_function(
-                """() => document.querySelector(
-                    'nav.sidebar-nav [data-nav="usage"]'
-                )?.getAttribute('aria-current') === 'location'"""
-            )
-            self.save_viewport_screenshot(page, "desktop-1280-usage-pointer")
-        finally:
-            context.close()
+    def test_keyboard_focus_stays_above_fixed_mobile_navigation(self):
+        for width in (320, 390):
+            with self.subTest(width=width):
+                context, page = self.open_page(width)
+                try:
+                    for _ in range(40):
+                        if page.locator("#apply-interval").evaluate(
+                            "element => element === document.activeElement"
+                        ):
+                            break
+                        page.keyboard.press("Tab")
+                    self.assertTrue(
+                        page.locator("#apply-interval").evaluate(
+                            "element => element === document.activeElement"
+                        )
+                    )
+                    page.keyboard.press("Tab")
+                    focus_state = page.evaluate(
+                        """() => {
+                            const focused = document.activeElement;
+                            const rect = focused.getBoundingClientRect();
+                            const nav = document.querySelector('.mobile-nav').getBoundingClientRect();
+                            return {
+                                isMetricInfo: focused.classList.contains('meta-info'),
+                                top: rect.top,
+                                bottom: rect.bottom,
+                                navTop: nav.top,
+                            };
+                        }"""
+                    )
+                    self.assertTrue(focus_state["isMetricInfo"], focus_state)
+                    self.assertGreaterEqual(focus_state["top"], 0, focus_state)
+                    self.assertLessEqual(focus_state["bottom"], focus_state["navTop"], focus_state)
+                    self.save_viewport_screenshot(page, f"mobile-{width}-focused-metric-info")
+                finally:
+                    context.close()
+
+    def test_models_selection_wins_equal_bottom_scroll_limit_until_user_scrolls(self):
+        for width in (320, 390, 1280):
+            with self.subTest(width=width):
+                mobile = width <= 800
+                nav_selector = "nav.mobile-nav" if mobile else "nav.sidebar-nav"
+                context, page = self.open_page(
+                    width,
+                    mobile=mobile,
+                    empty_history=True,
+                    empty_models=True,
+                )
+                try:
+                    self.assertTrue(page.get_by_text("No sessions", exact=True).is_visible())
+                    self.assertTrue(page.get_by_text("No data", exact=True).is_visible())
+                    nav = page.locator(nav_selector)
+                    nav.get_by_role("link", name="Models", exact=True).click()
+                    page.wait_for_function(
+                        f"""() => window.scrollY + window.innerHeight >=
+                            document.documentElement.scrollHeight - 1
+                            && document.querySelector(
+                                '{nav_selector} [data-nav="models"]'
+                            )?.getAttribute('aria-current') === 'location'"""
+                    )
+                    self.save_viewport_screenshot(
+                        page,
+                        f"{('mobile' if mobile else 'desktop')}-{width}-models-empty-pointer",
+                    )
+
+                    nav.get_by_role("link", name="Overview", exact=True).click()
+                    page.mouse.wheel(0, 10000)
+                    page.wait_for_function(
+                        "() => window.scrollY + window.innerHeight >= "
+                        "document.documentElement.scrollHeight - 1"
+                    )
+                    usage_link = nav.get_by_role("link", name="Usage", exact=True)
+                    page.wait_for_function(
+                        "element => element.getAttribute('aria-current') === 'location'",
+                        arg=usage_link.element_handle(),
+                    )
+                finally:
+                    context.close()
+
+    def test_desktop_sidebar_navigation_supports_pointer_and_keyboard(self):
+        destinations = (
+            ("#cost", "Overview", "cost"),
+            ("#models", "Models", "models"),
+            ("#usage", "Usage", "usage"),
+            ("/settings", "Settings", None),
+        )
+        for href, label, section_id in destinations:
+            with self.subTest(destination=label, method="pointer"):
+                context, page = self.open_page(1280, mobile=False)
+                try:
+                    self.assertTrue(page.locator("nav.sidebar-nav").is_visible())
+                    self.assertFalse(page.locator("nav.mobile-nav").is_visible())
+                    link = page.locator("nav.sidebar-nav").get_by_role(
+                        "link", name=label, exact=True
+                    )
+                    self.assertEqual(link.get_attribute("href"), href)
+                    link.click()
+                    if section_id:
+                        self.assert_section_destination(
+                            page, section_id, "nav.sidebar-nav"
+                        )
+                    else:
+                        page.wait_for_url("**/settings")
+                        self.assertEqual(
+                            page.get_by_role("heading", level=1).inner_text(),
+                            "Settings",
+                        )
+                    self.save_viewport_screenshot(
+                        page, f"desktop-1280-{label.lower()}-pointer"
+                    )
+                finally:
+                    context.close()
+
+            with self.subTest(destination=label, method="keyboard"):
+                context, page = self.open_page(1280, mobile=False)
+                try:
+                    for _ in range(("Overview", "Models", "Usage", "Settings").index(label) + 1):
+                        page.keyboard.press("Tab")
+                    link = page.locator("nav.sidebar-nav").get_by_role(
+                        "link", name=label, exact=True
+                    )
+                    self.assertTrue(
+                        link.evaluate("element => element === document.activeElement")
+                    )
+                    focus = page.evaluate(
+                        """() => {
+                            const style = getComputedStyle(document.activeElement);
+                            return {
+                                width: parseFloat(style.outlineWidth),
+                                style: style.outlineStyle,
+                                color: style.outlineColor,
+                            };
+                        }"""
+                    )
+                    self.assertGreaterEqual(focus["width"], 2)
+                    self.assertEqual(focus["style"], "solid")
+                    self.assertNotIn("0, 0, 0, 0", focus["color"])
+                    self.assertEqual(link.get_attribute("href"), href)
+                    page.keyboard.press("Enter")
+                    if section_id:
+                        self.assert_section_destination(
+                            page, section_id, "nav.sidebar-nav"
+                        )
+                    else:
+                        page.wait_for_url("**/settings")
+                        self.assertEqual(
+                            page.get_by_role("heading", level=1).inner_text(),
+                            "Settings",
+                        )
+                    self.save_viewport_screenshot(
+                        page, f"desktop-1280-{label.lower()}-keyboard"
+                    )
+                finally:
+                    context.close()
 
 
 if __name__ == "__main__":
