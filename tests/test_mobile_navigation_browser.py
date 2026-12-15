@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import os
 import threading
 import unittest
+from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 from werkzeug.serving import make_server
@@ -12,6 +14,9 @@ import app as dashboard_app
 class MobileNavigationBrowserTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls.screenshot_dir = os.environ.get("DASHBOARD_NAV_SCREENSHOT_DIR")
+        if cls.screenshot_dir:
+            Path(cls.screenshot_dir).mkdir(parents=True, exist_ok=True)
         cls.server = make_server("127.0.0.1", 0, dashboard_app.app, threaded=True)
         cls.server_thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.server_thread.start()
@@ -25,6 +30,12 @@ class MobileNavigationBrowserTests(unittest.TestCase):
         cls.playwright.stop()
         cls.server.shutdown()
         cls.server_thread.join(timeout=5)
+
+    def save_viewport_screenshot(self, page, name: str):
+        if not self.screenshot_dir:
+            return
+        screenshot_path = Path(self.screenshot_dir) / f"{name}.png"
+        page.screenshot(path=str(screenshot_path), animations="disabled")
 
     def open_page(
         self, width: int, *, mobile: bool = True, empty_history: bool = False
@@ -118,6 +129,9 @@ class MobileNavigationBrowserTests(unittest.TestCase):
                     for left, right in zip(boxes, boxes[1:]):
                         self.assertLessEqual(left["x"] + left["width"], right["x"] + 1)
                     self.assert_mobile_page_has_no_horizontal_overflow(page, width)
+                    self.save_viewport_screenshot(
+                        page, f"mobile-{width}-navigation-overview"
+                    )
                 finally:
                     context.close()
 
@@ -146,6 +160,9 @@ class MobileNavigationBrowserTests(unittest.TestCase):
                                 page.get_by_role("heading", level=1).inner_text(),
                                 "Settings",
                             )
+                        self.save_viewport_screenshot(
+                            page, f"mobile-{width}-{label.lower()}-touch"
+                        )
                     finally:
                         context.close()
 
@@ -188,6 +205,9 @@ class MobileNavigationBrowserTests(unittest.TestCase):
                     self.assertEqual(state["active"], "location", state)
                     self.assertLess(state["sectionTop"], state["innerHeight"], state)
                     self.assertGreater(state["sectionBottom"], 0, state)
+                    self.save_viewport_screenshot(
+                        page, f"mobile-{width}-usage-empty-history-bottom"
+                    )
                 finally:
                     context.close()
 
@@ -237,6 +257,9 @@ class MobileNavigationBrowserTests(unittest.TestCase):
                         page.get_by_role("heading", level=1).inner_text(),
                         "Settings",
                     )
+                self.save_viewport_screenshot(
+                    page, f"mobile-320-{label.lower()}-keyboard"
+                )
         finally:
             context.close()
 
@@ -254,6 +277,7 @@ class MobileNavigationBrowserTests(unittest.TestCase):
                     'nav.sidebar-nav [data-nav="usage"]'
                 )?.getAttribute('aria-current') === 'location'"""
             )
+            self.save_viewport_screenshot(page, "desktop-1280-usage-pointer")
         finally:
             context.close()
 

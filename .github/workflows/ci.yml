@@ -29,7 +29,18 @@ jobs:
         run: uv run playwright install --with-deps chromium
 
       - name: Run tests
+        env:
+          DASHBOARD_NAV_SCREENSHOT_DIR: artifacts/mobile-navigation
         run: uv run python -m unittest tests.test_app tests.test_readme tests.test_mobile_navigation_browser -v
 
       - name: Compile Python files
         run: uv run python -m py_compile app.py scripts/snapshot_dashboard.py
+
+      - name: Upload mobile navigation screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobile-navigation-screenshots-${{ github.run_id }}
+          path: artifacts/mobile-navigation/*.png
+          if-no-files-found: error
+          retention-days: 14
