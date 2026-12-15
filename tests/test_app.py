@@ -2520,7 +2520,8 @@ class DashboardApiTests(unittest.TestCase):
         self.assertIn("link.removeAttribute('aria-current')", html)
         self.assertIn('const navSectionIds = new Set(', html)
         self.assertIn('function updateActiveSectionNavFromViewport()', html)
-        self.assertIn('section.getBoundingClientRect().top', html)
+        self.assertIn('const rect = section.getBoundingClientRect();', html)
+        self.assertIn('const atDocumentBottom = window.scrollY > 0', html)
         self.assertIn("window.addEventListener('scroll', updateActiveSectionNavFromViewport, { passive: true });", html)
 
     def test_favicon_route_returns_svg_icon(self):

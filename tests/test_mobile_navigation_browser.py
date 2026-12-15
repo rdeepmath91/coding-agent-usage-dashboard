@@ -26,7 +26,9 @@ class MobileNavigationBrowserTests(unittest.TestCase):
         cls.server.shutdown()
         cls.server_thread.join(timeout=5)
 
-    def open_page(self, width: int, *, mobile: bool = True):
+    def open_page(
+        self, width: int, *, mobile: bool = True, empty_history: bool = False
+    ):
         context = self.browser.new_context(
             viewport={"width": width, "height": 844},
             device_scale_factor=1,
@@ -35,6 +37,15 @@ class MobileNavigationBrowserTests(unittest.TestCase):
             reduced_motion="reduce",
         )
         page = context.new_page()
+        if empty_history:
+            page.route(
+                "**/api/usage-history*",
+                lambda route: route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body="[]",
+                ),
+            )
         response = page.goto(f"{self.base_url}/?simulate=1", wait_until="networkidle")
         self.assertIsNotNone(response)
         self.assertEqual(response.status, 200)
@@ -137,6 +148,48 @@ class MobileNavigationBrowserTests(unittest.TestCase):
                             )
                     finally:
                         context.close()
+
+    def test_usage_remains_active_at_bottom_with_no_sessions(self):
+        for width in (320, 390):
+            with self.subTest(width=width):
+                context, page = self.open_page(width, empty_history=True)
+                try:
+                    self.assertTrue(
+                        page.get_by_text("No sessions", exact=True).is_visible()
+                    )
+                    page.locator("nav.mobile-nav").get_by_role(
+                        "link", name="Usage", exact=True
+                    ).tap()
+                    page.wait_for_url("**#usage")
+                    page.evaluate(
+                        "window.scrollTo({top: document.documentElement.scrollHeight, behavior: 'instant'})"
+                    )
+                    page.wait_for_function(
+                        "() => window.scrollY + window.innerHeight >= "
+                        "document.documentElement.scrollHeight - 1"
+                    )
+                    page.wait_for_timeout(50)
+                    state = page.evaluate(
+                        """() => {
+                            const rect = document.getElementById('usage').getBoundingClientRect();
+                            const link = document.querySelector(
+                                '.mobile-nav [data-nav="usage"]'
+                            );
+                            return {
+                                scrollY: window.scrollY,
+                                innerHeight: window.innerHeight,
+                                scrollHeight: document.documentElement.scrollHeight,
+                                active: link?.getAttribute('aria-current'),
+                                sectionTop: rect.top,
+                                sectionBottom: rect.bottom,
+                            };
+                        }"""
+                    )
+                    self.assertEqual(state["active"], "location", state)
+                    self.assertLess(state["sectionTop"], state["innerHeight"], state)
+                    self.assertGreater(state["sectionBottom"], 0, state)
+                finally:
+                    context.close()
 
     def test_keyboard_navigation_activates_each_destination_with_visible_focus(self):
         destinations = (

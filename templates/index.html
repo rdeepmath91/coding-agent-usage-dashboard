@@ -2737,10 +2737,24 @@ function updateActiveSectionNavFromViewport() {
   if (navScrollFrame !== null) return;
   navScrollFrame = requestAnimationFrame(() => {
     navScrollFrame = null;
-    const activeSection = navSections
-      .map(section => ({ section, top: section.getBoundingClientRect().top }))
-      .filter(item => item.top <= 120)
-      .sort((a, b) => b.top - a.top)[0]?.section || navSections[0];
+    const sectionPositions = navSections.map(section => {
+      const rect = section.getBoundingClientRect();
+      return { section, top: rect.top, bottom: rect.bottom };
+    });
+    const visibleSections = sectionPositions.filter(
+      item => item.bottom > 0 && item.top < window.innerHeight
+    );
+    const atDocumentBottom = window.scrollY > 0
+      && window.scrollY + window.innerHeight
+        >= document.documentElement.scrollHeight - 1;
+    const activeSection = (atDocumentBottom
+      ? visibleSections.slice(-1)[0]?.section
+      : null)
+      || sectionPositions
+        .filter(item => item.top <= 120 && item.bottom > 120)
+        .sort((a, b) => b.top - a.top)[0]?.section
+      || visibleSections.slice(-1)[0]?.section
+      || navSections[0];
     if (activeSection) setActiveSectionNav(activeSection.id);
   });
 }
