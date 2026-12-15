@@ -340,6 +340,39 @@ class MobileNavigationBrowserTests(unittest.TestCase):
                                 '{nav_selector} [data-nav="models"]'
                             )?.getAttribute('aria-current') === 'location'"""
                     )
+                    model_heading = page.get_by_role("heading", name="Model Breakdown")
+                    heading_rect = model_heading.evaluate(
+                        "element => element.getBoundingClientRect().toJSON()"
+                    )
+                    self.assertGreaterEqual(heading_rect["top"], 0, heading_rect)
+                    self.assertLessEqual(heading_rect["bottom"], 844, heading_rect)
+                    scroll_y = page.evaluate("window.scrollY")
+                    if mobile:
+                        model_heading.tap()
+                    else:
+                        model_heading.click()
+                    page.evaluate(
+                        "() => new Promise(resolve => requestAnimationFrame(() => "
+                        "requestAnimationFrame(resolve)))"
+                    )
+                    self.assertEqual(page.evaluate("window.scrollY"), scroll_y)
+                    models_link = nav.get_by_role("link", name="Models", exact=True)
+                    self.assertEqual(
+                        models_link.get_attribute("aria-current"), "location"
+                    )
+
+                    nav.get_by_role("link", name="Usage", exact=True).click()
+                    usage_link = nav.get_by_role("link", name="Usage", exact=True)
+                    self.assertEqual(
+                        usage_link.get_attribute("aria-current"), "location"
+                    )
+                    page.go_back()
+                    page.wait_for_url("**#models")
+                    page.wait_for_function(
+                        f"""() => document.querySelector(
+                            '{nav_selector} [data-nav="models"]'
+                        )?.getAttribute('aria-current') === 'location'"""
+                    )
                     self.save_viewport_screenshot(
                         page,
                         f"{('mobile' if mobile else 'desktop')}-{width}-models-empty-pointer",
@@ -351,10 +384,10 @@ class MobileNavigationBrowserTests(unittest.TestCase):
                         "() => window.scrollY + window.innerHeight >= "
                         "document.documentElement.scrollHeight - 1"
                     )
-                    usage_link = nav.get_by_role("link", name="Usage", exact=True)
                     page.wait_for_function(
-                        "element => element.getAttribute('aria-current') === 'location'",
-                        arg=usage_link.element_handle(),
+                        f"""() => document.querySelector(
+                            '{nav_selector} [data-nav="usage"]'
+                        )?.getAttribute('aria-current') === 'location'"""
                     )
                 finally:
                     context.close()

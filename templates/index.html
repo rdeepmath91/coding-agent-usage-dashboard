@@ -2739,18 +2739,32 @@ const navSections = [...navSectionIds]
   .filter(Boolean);
 let navScrollFrame = null;
 
-function clearExplicitNavSelection(event) {
-  if (event?.type === 'pointerdown' && event.target.closest('.nav-item[data-nav]')) return;
+function clearExplicitNavSelectionOnScrollGesture(event) {
+  if (event?.type === 'pointerdown') {
+    const root = document.documentElement;
+    const verticalScrollbarWidth = window.innerWidth - root.clientWidth;
+    const horizontalScrollbarHeight = window.innerHeight - root.clientHeight;
+    const onScrollbar = (verticalScrollbarWidth > 0 && event.clientX >= root.clientWidth)
+      || (horizontalScrollbarHeight > 0 && event.clientY >= root.clientHeight);
+    if (!onScrollbar) return;
+  }
   explicitlySelectedNavSectionId = null;
   updateActiveSectionNavFromViewport();
 }
 
-window.addEventListener('wheel', clearExplicitNavSelection, { passive: true });
-window.addEventListener('touchstart', clearExplicitNavSelection, { passive: true });
-window.addEventListener('pointerdown', clearExplicitNavSelection, { passive: true });
+window.addEventListener('wheel', clearExplicitNavSelectionOnScrollGesture, { passive: true });
+window.addEventListener('touchmove', clearExplicitNavSelectionOnScrollGesture, { passive: true });
+window.addEventListener('pointerdown', clearExplicitNavSelectionOnScrollGesture, { passive: true });
+window.addEventListener('hashchange', () => {
+  const sectionId = window.location.hash.slice(1);
+  if (!navSectionIds.has(sectionId)) return;
+  explicitlySelectedNavSectionId = sectionId;
+  setActiveSectionNav(sectionId);
+  updateActiveSectionNavFromViewport();
+});
 document.addEventListener('keydown', event => {
   if (['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', 'Home', 'End', ' ', 'Spacebar'].includes(event.key)) {
-    clearExplicitNavSelection();
+    clearExplicitNavSelectionOnScrollGesture();
   }
 });
 
