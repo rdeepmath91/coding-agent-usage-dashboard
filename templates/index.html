@@ -2789,6 +2789,15 @@ document.addEventListener('keydown', event => {
   }
 });
 
+function alignSelectedNavFragmentAfterInitialLoad() {
+  const sectionId = window.location.hash.slice(1);
+  if (sectionId !== explicitlySelectedNavSectionId) return;
+  document.getElementById(sectionId)?.scrollIntoView({
+    block: 'start',
+    behavior: 'instant',
+  });
+}
+
 function updateActiveSectionNavFromViewport() {
   if (navScrollFrame !== null) return;
   navScrollFrame = requestAnimationFrame(() => {
@@ -2838,7 +2847,7 @@ document.addEventListener('keydown', event => {
 // ── Init ────────────────────────────────────────────────────────────────────
 loadAppVersion();
 updateRangeStatus();
-loadAll();
+loadAll().then(alignSelectedNavFragmentAfterInitialLoad);
 
 // Auto-refresh every 60s
 setInterval(loadAll, 60000);

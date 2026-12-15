@@ -451,7 +451,7 @@ class MobileNavigationBrowserTests(unittest.TestCase):
                     context.close()
 
     def test_models_hash_entry_and_reload_keep_the_models_link_current(self):
-        for width in (320, 390, 1280):
+        for width in (320, 390, 800, 801, 1280):
             with self.subTest(width=width):
                 mobile = width <= 800
                 nav_selector = "nav.mobile-nav" if mobile else "nav.sidebar-nav"
@@ -488,11 +488,28 @@ class MobileNavigationBrowserTests(unittest.TestCase):
                                 viewport: window.innerHeight,
                                 scrollHeight: document.documentElement.scrollHeight,
                                 hash: window.location.hash,
+                                heading: (() => {{
+                                    const rect = document.querySelector('#models h2')?.getBoundingClientRect();
+                                    return rect ? {{ top: rect.top, bottom: rect.bottom }} : null;
+                                }})(),
+                                visibleBottom: (() => {{
+                                    const nav = document.querySelector('nav.mobile-nav');
+                                    return nav && getComputedStyle(nav).display !== 'none'
+                                        ? nav.getBoundingClientRect().top
+                                        : window.innerHeight;
+                                }})(),
                                 selected: explicitlySelectedNavSectionId,
                                 entryMode: '{entry_mode}'
                             }})"""
                         )
                         self.assertEqual(nav_state["current"], "models", nav_state)
+                        self.assertIsNotNone(nav_state["heading"], nav_state)
+                        self.assertGreaterEqual(nav_state["heading"]["top"], 0, nav_state)
+                        self.assertLessEqual(
+                            nav_state["heading"]["bottom"],
+                            nav_state["visibleBottom"],
+                            nav_state,
+                        )
                     self.save_viewport_screenshot(
                         page,
                         f"{('mobile' if mobile else 'desktop')}-{width}-models-hash-reload",
