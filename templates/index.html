@@ -2740,28 +2740,49 @@ const navSections = [...navSectionIds]
 let navScrollFrame = null;
 
 function clearExplicitNavSelectionOnScrollGesture(event) {
+  if (event?.type === 'wheel'
+      && Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+  if (event?.type === 'touchmove') {
+    const start = navTouchStart;
+    const touch = [...event.touches].find(item => item.identifier === start?.id);
+    if (!start || !touch) return;
+    const horizontalDistance = Math.abs(touch.clientX - start.x);
+    const verticalDistance = Math.abs(touch.clientY - start.y);
+    if (verticalDistance <= Math.max(horizontalDistance, 8)) return;
+  }
   if (event?.type === 'pointerdown') {
     const root = document.documentElement;
     const verticalScrollbarWidth = window.innerWidth - root.clientWidth;
-    const horizontalScrollbarHeight = window.innerHeight - root.clientHeight;
-    const onScrollbar = (verticalScrollbarWidth > 0 && event.clientX >= root.clientWidth)
-      || (horizontalScrollbarHeight > 0 && event.clientY >= root.clientHeight);
-    if (!onScrollbar) return;
+    if (verticalScrollbarWidth <= 0 || event.clientX < root.clientWidth) return;
   }
   explicitlySelectedNavSectionId = null;
   updateActiveSectionNavFromViewport();
 }
 
+let navTouchStart = null;
+window.addEventListener('touchstart', event => {
+  const touch = event.touches[0];
+  if (touch) navTouchStart = {
+    id: touch.identifier,
+    x: touch.clientX,
+    y: touch.clientY,
+  };
+}, { passive: true });
+window.addEventListener('touchend', () => { navTouchStart = null; }, { passive: true });
+window.addEventListener('touchcancel', () => { navTouchStart = null; }, { passive: true });
 window.addEventListener('wheel', clearExplicitNavSelectionOnScrollGesture, { passive: true });
 window.addEventListener('touchmove', clearExplicitNavSelectionOnScrollGesture, { passive: true });
 window.addEventListener('pointerdown', clearExplicitNavSelectionOnScrollGesture, { passive: true });
-window.addEventListener('hashchange', () => {
+function syncExplicitNavSelectionFromHash() {
   const sectionId = window.location.hash.slice(1);
-  if (!navSectionIds.has(sectionId)) return;
-  explicitlySelectedNavSectionId = sectionId;
-  setActiveSectionNav(sectionId);
+  explicitlySelectedNavSectionId = navSectionIds.has(sectionId) ? sectionId : null;
+  if (explicitlySelectedNavSectionId) {
+    setActiveSectionNav(explicitlySelectedNavSectionId);
+  }
   updateActiveSectionNavFromViewport();
-});
+}
+window.addEventListener('hashchange', syncExplicitNavSelectionFromHash);
+syncExplicitNavSelectionFromHash();
 document.addEventListener('keydown', event => {
   if (['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', 'Home', 'End', ' ', 'Spacebar'].includes(event.key)) {
     clearExplicitNavSelectionOnScrollGesture();
@@ -2787,9 +2808,8 @@ function updateActiveSectionNavFromViewport() {
         && item.bottom > 0
         && item.top < window.innerHeight
     )?.section;
-    const activeSection = (atDocumentBottom
-      ? explicitlySelectedSection || visibleSections.slice(-1)[0]?.section
-      : null)
+    const activeSection = explicitlySelectedSection
+      || (atDocumentBottom ? visibleSections.slice(-1)[0]?.section : null)
       || sectionPositions
         .filter(item => item.top <= 120 && item.bottom > 120)
         .sort((a, b) => b.top - a.top)[0]?.section

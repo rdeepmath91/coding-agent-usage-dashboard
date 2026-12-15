@@ -44,6 +44,7 @@ class MobileNavigationBrowserTests(unittest.TestCase):
         mobile: bool = True,
         empty_history: bool = False,
         empty_models: bool = False,
+        initial_hash: str = "",
     ):
         context = self.browser.new_context(
             viewport={"width": width, "height": 844},
@@ -71,7 +72,10 @@ class MobileNavigationBrowserTests(unittest.TestCase):
                     body="[]",
                 ),
             )
-        response = page.goto(f"{self.base_url}/?simulate=1", wait_until="networkidle")
+        url = f"{self.base_url}/?simulate=1"
+        if initial_hash:
+            url += f"#{initial_hash}"
+        response = page.goto(url, wait_until="networkidle")
         self.assertIsNotNone(response)
         self.assertEqual(response.status, 200)
         return context, page
@@ -333,13 +337,28 @@ class MobileNavigationBrowserTests(unittest.TestCase):
                     self.assertTrue(page.get_by_text("No data", exact=True).is_visible())
                     nav = page.locator(nav_selector)
                     nav.get_by_role("link", name="Models", exact=True).click()
-                    page.wait_for_function(
-                        f"""() => window.scrollY + window.innerHeight >=
-                            document.documentElement.scrollHeight - 1
-                            && document.querySelector(
-                                '{nav_selector} [data-nav="models"]'
-                            )?.getAttribute('aria-current') === 'location'"""
+                    page.evaluate(
+                        "() => new Promise(resolve => requestAnimationFrame(() => "
+                        "requestAnimationFrame(resolve)))"
                     )
+                    nav_state = page.evaluate(
+                        f"""() => ({{
+                            current: document.querySelector(
+                                '{nav_selector} [aria-current]'
+                            )?.dataset.nav,
+                            scrollY: window.scrollY,
+                            viewport: window.innerHeight,
+                            scrollHeight: document.documentElement.scrollHeight,
+                            hash: window.location.hash,
+                            selected: explicitlySelectedNavSectionId
+                        }})"""
+                    )
+                    self.assertGreaterEqual(
+                        nav_state["scrollY"] + nav_state["viewport"],
+                        nav_state["scrollHeight"] - 1,
+                        nav_state,
+                    )
+                    self.assertEqual(nav_state["current"], "models", nav_state)
                     model_heading = page.get_by_role("heading", name="Model Breakdown")
                     heading_rect = model_heading.evaluate(
                         "element => element.getBoundingClientRect().toJSON()"
@@ -360,6 +379,44 @@ class MobileNavigationBrowserTests(unittest.TestCase):
                     self.assertEqual(
                         models_link.get_attribute("aria-current"), "location"
                     )
+                    if mobile:
+                        table_scroller = page.locator("#models .table-scroll")
+                        scroller_box = table_scroller.bounding_box()
+                        touch_session = page.context.new_cdp_session(page)
+                        touch_x = scroller_box["x"] + scroller_box["width"] - 12
+                        touch_y = scroller_box["y"] + scroller_box["height"] / 2
+                        initial_scroll_y = page.evaluate("window.scrollY")
+                        touch_session.send(
+                            "Input.dispatchTouchEvent",
+                            {
+                                "type": "touchStart",
+                                "touchPoints": [
+                                    {"x": touch_x, "y": touch_y, "id": 1}
+                                ],
+                            },
+                        )
+                        touch_session.send(
+                            "Input.dispatchTouchEvent",
+                            {
+                                "type": "touchMove",
+                                "touchPoints": [
+                                    {"x": touch_x - 140, "y": touch_y, "id": 1}
+                                ],
+                            },
+                        )
+                        touch_session.send(
+                            "Input.dispatchTouchEvent",
+                            {"type": "touchEnd", "touchPoints": []},
+                        )
+                        page.evaluate(
+                            "() => new Promise(resolve => requestAnimationFrame(() => "
+                            "requestAnimationFrame(resolve)))"
+                        )
+                        self.assertGreater(table_scroller.evaluate("el => el.scrollLeft"), 0)
+                        self.assertEqual(page.evaluate("window.scrollY"), initial_scroll_y)
+                        self.assertEqual(
+                            models_link.get_attribute("aria-current"), "location"
+                        )
 
                     nav.get_by_role("link", name="Usage", exact=True).click()
                     usage_link = nav.get_by_role("link", name="Usage", exact=True)
@@ -388,6 +445,57 @@ class MobileNavigationBrowserTests(unittest.TestCase):
                         f"""() => document.querySelector(
                             '{nav_selector} [data-nav="usage"]'
                         )?.getAttribute('aria-current') === 'location'"""
+                    )
+
+                finally:
+                    context.close()
+
+    def test_models_hash_entry_and_reload_keep_the_models_link_current(self):
+        for width in (320, 390, 1280):
+            with self.subTest(width=width):
+                mobile = width <= 800
+                nav_selector = "nav.mobile-nav" if mobile else "nav.sidebar-nav"
+                context, page = self.open_page(
+                    width,
+                    mobile=mobile,
+                    empty_history=True,
+                    empty_models=True,
+                    initial_hash="models",
+                )
+                try:
+                    for entry_mode in ("direct", "reload"):
+                        if entry_mode == "reload":
+                            response = page.reload(wait_until="networkidle")
+                            self.assertIsNotNone(response)
+                            self.assertEqual(response.status, 200)
+                        self.assertTrue(
+                            page.get_by_text("No sessions", exact=True).is_visible()
+                        )
+                        self.assertTrue(
+                            page.get_by_text("No data", exact=True).is_visible()
+                        )
+                        page.wait_for_url("**#models")
+                        page.evaluate(
+                            "() => new Promise(resolve => requestAnimationFrame(() => "
+                            "requestAnimationFrame(resolve)))"
+                        )
+                        nav_state = page.evaluate(
+                            f"""() => ({{
+                                current: document.querySelector(
+                                    '{nav_selector} [aria-current]'
+                                )?.dataset.nav,
+                                scrollY: window.scrollY,
+                                viewport: window.innerHeight,
+                                scrollHeight: document.documentElement.scrollHeight,
+                                hash: window.location.hash,
+                                selected: explicitlySelectedNavSectionId,
+                                entryMode: '{entry_mode}'
+                            }})"""
+                        )
+                        self.assertEqual(nav_state["current"], "models", nav_state)
+                    self.save_viewport_screenshot(
+                        page,
+                        f"{('mobile' if mobile else 'desktop')}-{width}-models-hash-reload",
                     )
                 finally:
                     context.close()
