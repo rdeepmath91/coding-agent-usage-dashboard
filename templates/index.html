@@ -1072,7 +1072,10 @@
     }
     .data-table tr:hover .model-identity-cell,
     .data-table tr:hover .session-identity-cell { background: var(--bg-tertiary); }
-    .data-table tr.model-filter-row.active .model-identity-cell { background: rgb(33 150 243 / 0.1); }
+    .data-table tr.model-filter-row.active .model-identity-cell {
+      background: linear-gradient(rgb(33 150 243 / 0.1), rgb(33 150 243 / 0.1)), var(--bg-primary);
+    }
+    .data-table .session-identity-cell > .desktop-session-tool { display: none; }
     .data-table .model-cell { min-width: 0; overflow-wrap: normal; }
     .data-table .model-label { display: block; overflow-wrap: break-word; }
     .data-table .mobile-identity-tool { display: inline-flex; margin-bottom: 6px; }
@@ -2798,11 +2801,13 @@ async function loadHistory(refreshId = rangeRefreshId, query = rangeQuery()) {
 
       const toolCell = document.createElement('td');
       toolCell.className = 'tool-cell session-identity-cell';
-      toolCell.appendChild(createToolPill({
+      const desktopToolPill = createToolPill({
         tool: s.tool,
         toolColor: s.tool_color,
         sourcePath: s.source_path,
-      }));
+      });
+      desktopToolPill.classList.add('desktop-session-tool');
+      toolCell.appendChild(desktopToolPill);
 
       const mobileIdentity = document.createElement('div');
       mobileIdentity.className = 'mobile-session-identity';
