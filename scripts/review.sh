@@ -26,8 +26,11 @@ if [[ "$MODE" == "docs" ]]; then
   exit 0
 fi
 
+printf '\n==> Installing Chromium for browser regression tests\n'
+uv run playwright install chromium
+
 printf '\n==> Running tests\n'
-uv run python -m unittest tests.test_app tests.test_readme -v
+uv run python -m unittest tests.test_app tests.test_readme tests.test_mobile_navigation_browser -v
 
 printf '\n==> Compiling Python files\n'
 uv run python -m py_compile app.py scripts/snapshot_dashboard.py

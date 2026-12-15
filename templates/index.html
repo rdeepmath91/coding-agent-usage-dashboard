@@ -70,6 +70,12 @@
 
   .sidebar .logo span { color: var(--text-tertiary); font-weight: 400; }
 
+  .sidebar-nav {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
   .nav-item {
     display: flex;
     align-items: center;
@@ -94,6 +100,13 @@
     background: var(--accent);
     border-radius: 2px;
   }
+  .nav-item:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    z-index: 1;
+  }
+
+  .mobile-nav { display: none; }
 
   .main-area {
     flex: 1;
@@ -973,9 +986,39 @@
   }
 
   @media (max-width: 800px) {
+    html { scroll-padding-bottom: calc(80px + env(safe-area-inset-bottom)); }
     .app-layout { display: block; }
     .sidebar { display: none; }
-    .main-area { padding: 24px 16px; }
+    .main-area { padding: 24px 16px calc(80px + env(safe-area-inset-bottom)); }
+    .mobile-nav {
+      position: fixed;
+      inset-inline: 0;
+      bottom: 0;
+      z-index: 20;
+      display: flex;
+      gap: 2px;
+      padding: 6px max(4px, env(safe-area-inset-right)) calc(6px + env(safe-area-inset-bottom)) max(4px, env(safe-area-inset-left));
+      background: var(--bg-secondary);
+      border-top: 1px solid var(--border);
+    }
+    .mobile-nav .nav-item {
+      flex: 1 1 0;
+      min-width: 0;
+      justify-content: center;
+      gap: 4px;
+      padding: 9px 2px;
+      font-size: 11px;
+      line-height: 1.2;
+      white-space: nowrap;
+    }
+    .mobile-nav .nav-item.active::before {
+      left: 16px;
+      right: 16px;
+      top: auto;
+      bottom: 2px;
+      width: auto;
+      height: 2px;
+    }
     .app-update-button { width: 100%; }
     .usage-summary { grid-template-columns: 1fr; gap: 10px; }
     .usage-summary-eyebrow { border-right: 0; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
@@ -998,11 +1041,20 @@
   <!-- Sidebar -->
   <aside class="sidebar">
     <div class="logo">coding agent <span>usage</span></div>
-    <a href="#cost" class="nav-item active" data-nav="cost">☤ Overview</a>
-    <a href="#models" class="nav-item" data-nav="models">◇ Models</a>
-    <a href="#usage" class="nav-item" data-nav="usage">◆ Usage</a>
-    <a href="/settings" class="nav-item">⚙ Settings</a>
+    <nav class="sidebar-nav" aria-label="Primary navigation">
+      <a href="#cost" class="nav-item active" data-nav="cost" aria-current="location"><span aria-hidden="true">☤</span><span>Overview</span></a>
+      <a href="#models" class="nav-item" data-nav="models"><span aria-hidden="true">◇</span><span>Models</span></a>
+      <a href="#usage" class="nav-item" data-nav="usage"><span aria-hidden="true">◆</span><span>Usage</span></a>
+      <a href="/settings" class="nav-item"><span aria-hidden="true">⚙</span><span>Settings</span></a>
+    </nav>
   </aside>
+
+  <nav class="mobile-nav" aria-label="Primary navigation">
+    <a href="#cost" class="nav-item active" data-nav="cost" aria-current="location"><span aria-hidden="true">☤</span><span>Overview</span></a>
+    <a href="#models" class="nav-item" data-nav="models"><span aria-hidden="true">◇</span><span>Models</span></a>
+    <a href="#usage" class="nav-item" data-nav="usage"><span aria-hidden="true">◆</span><span>Usage</span></a>
+    <a href="/settings" class="nav-item"><span aria-hidden="true">⚙</span><span>Settings</span></a>
+  </nav>
 
   <!-- Main -->
   <main class="main-area">
@@ -2660,26 +2712,125 @@ async function loadHistory(refreshId = rangeRefreshId, query = rangeQuery()) {
   }
 }
 
-// ── Sidebar section navigation ──────────────────────────────────────────────
+// ── Section navigation ──────────────────────────────────────────────────────
+function setActiveSectionNav(id) {
+  document.querySelectorAll('.nav-item[data-nav]').forEach(link => {
+    const active = link.dataset.nav === id;
+    link.classList.toggle('active', active);
+    if (active) link.setAttribute('aria-current', 'location');
+    else link.removeAttribute('aria-current');
+  });
+}
+
+let explicitlySelectedNavSectionId = null;
+
 document.querySelectorAll('.nav-item[data-nav]').forEach(link => {
   link.addEventListener('click', () => {
-    document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
-    link.classList.add('active');
+    explicitlySelectedNavSectionId = link.dataset.nav;
+    setActiveSectionNav(link.dataset.nav);
   });
 });
 
-const sectionObserver = new IntersectionObserver(entries => {
-  const visible = entries
-    .filter(e => e.isIntersecting)
-    .sort((a, b) => b.intersectionRatio - a.intersectionRatio)[0];
-  if (!visible) return;
-  const id = visible.target.id;
-  document.querySelectorAll('.nav-item[data-nav]').forEach(n => {
-    n.classList.toggle('active', n.dataset.nav === id);
-  });
-}, { threshold: [0.2, 0.5, 0.8] });
+const navSectionIds = new Set(
+  [...document.querySelectorAll('.nav-item[data-nav]')].map(link => link.dataset.nav)
+);
+const navSections = [...navSectionIds]
+  .map(id => document.getElementById(id))
+  .filter(Boolean);
+let navScrollFrame = null;
 
-document.querySelectorAll('section[id]').forEach(s => sectionObserver.observe(s));
+function clearExplicitNavSelectionOnScrollGesture(event) {
+  if (event?.type === 'wheel'
+      && Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+  if (event?.type === 'touchmove') {
+    const start = navTouchStart;
+    const touch = [...event.touches].find(item => item.identifier === start?.id);
+    if (!start || !touch) return;
+    const horizontalDistance = Math.abs(touch.clientX - start.x);
+    const verticalDistance = Math.abs(touch.clientY - start.y);
+    if (verticalDistance <= Math.max(horizontalDistance, 8)) return;
+  }
+  if (event?.type === 'pointerdown') {
+    const root = document.documentElement;
+    const verticalScrollbarWidth = window.innerWidth - root.clientWidth;
+    if (verticalScrollbarWidth <= 0 || event.clientX < root.clientWidth) return;
+  }
+  explicitlySelectedNavSectionId = null;
+  updateActiveSectionNavFromViewport();
+}
+
+let navTouchStart = null;
+window.addEventListener('touchstart', event => {
+  const touch = event.touches[0];
+  if (touch) navTouchStart = {
+    id: touch.identifier,
+    x: touch.clientX,
+    y: touch.clientY,
+  };
+}, { passive: true });
+window.addEventListener('touchend', () => { navTouchStart = null; }, { passive: true });
+window.addEventListener('touchcancel', () => { navTouchStart = null; }, { passive: true });
+window.addEventListener('wheel', clearExplicitNavSelectionOnScrollGesture, { passive: true });
+window.addEventListener('touchmove', clearExplicitNavSelectionOnScrollGesture, { passive: true });
+window.addEventListener('pointerdown', clearExplicitNavSelectionOnScrollGesture, { passive: true });
+function syncExplicitNavSelectionFromHash() {
+  const sectionId = window.location.hash.slice(1);
+  explicitlySelectedNavSectionId = navSectionIds.has(sectionId) ? sectionId : null;
+  if (explicitlySelectedNavSectionId) {
+    setActiveSectionNav(explicitlySelectedNavSectionId);
+  }
+  updateActiveSectionNavFromViewport();
+}
+window.addEventListener('hashchange', syncExplicitNavSelectionFromHash);
+syncExplicitNavSelectionFromHash();
+document.addEventListener('keydown', event => {
+  if (['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', 'Home', 'End', ' ', 'Spacebar'].includes(event.key)) {
+    clearExplicitNavSelectionOnScrollGesture();
+  }
+});
+
+function alignSelectedNavFragmentAfterInitialLoad() {
+  const sectionId = window.location.hash.slice(1);
+  if (sectionId !== explicitlySelectedNavSectionId) return;
+  document.getElementById(sectionId)?.scrollIntoView({
+    block: 'start',
+    behavior: 'instant',
+  });
+}
+
+function updateActiveSectionNavFromViewport() {
+  if (navScrollFrame !== null) return;
+  navScrollFrame = requestAnimationFrame(() => {
+    navScrollFrame = null;
+    const sectionPositions = navSections.map(section => {
+      const rect = section.getBoundingClientRect();
+      return { section, top: rect.top, bottom: rect.bottom };
+    });
+    const visibleSections = sectionPositions.filter(
+      item => item.bottom > 0 && item.top < window.innerHeight
+    );
+    const atDocumentBottom = window.scrollY > 0
+      && window.scrollY + window.innerHeight
+        >= document.documentElement.scrollHeight - 1;
+    const explicitlySelectedSection = sectionPositions.find(
+      item => item.section.id === explicitlySelectedNavSectionId
+        && item.bottom > 0
+        && item.top < window.innerHeight
+    )?.section;
+    const activeSection = explicitlySelectedSection
+      || (atDocumentBottom ? visibleSections.slice(-1)[0]?.section : null)
+      || sectionPositions
+        .filter(item => item.top <= 120 && item.bottom > 120)
+        .sort((a, b) => b.top - a.top)[0]?.section
+      || visibleSections.slice(-1)[0]?.section
+      || navSections[0];
+    if (activeSection) setActiveSectionNav(activeSection.id);
+  });
+}
+
+window.addEventListener('scroll', updateActiveSectionNavFromViewport, { passive: true });
+window.addEventListener('resize', updateActiveSectionNavFromViewport);
+updateActiveSectionNavFromViewport();
 
 document.addEventListener('click', event => {
   if (!event.target.closest('.meta-info-wrap')) {
@@ -2696,7 +2847,7 @@ document.addEventListener('keydown', event => {
 // ── Init ────────────────────────────────────────────────────────────────────
 loadAppVersion();
 updateRangeStatus();
-loadAll();
+loadAll().then(alignSelectedNavFragmentAfterInitialLoad);
 
 // Auto-refresh every 60s
 setInterval(loadAll, 60000);

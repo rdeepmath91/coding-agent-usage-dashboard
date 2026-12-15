@@ -2497,6 +2497,41 @@ class DashboardApiTests(unittest.TestCase):
         self.assertIn('bindMetaInfoInteractions', html)
         self.assertIn('<link rel="icon" href="/favicon.ico" type="image/svg+xml">', html)
 
+    def test_mobile_navigation_has_accessible_links_and_safe_area_spacing(self):
+        response = self.client.get('/')
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        self.assertIn('<nav class="mobile-nav" aria-label="Primary navigation">', html)
+        mobile_nav = html.split('<nav class="mobile-nav"', 1)[1].split('</nav>', 1)[0]
+        for href, label in (
+            ('#cost', 'Overview'),
+            ('#models', 'Models'),
+            ('#usage', 'Usage'),
+            ('/settings', 'Settings'),
+        ):
+            self.assertIn(f'href="{href}"', mobile_nav)
+            self.assertIn(f'<span>{label}</span>', mobile_nav)
+        self.assertIn('position: fixed;', html)
+        self.assertIn('display: flex;', html)
+        self.assertIn('padding: 24px 16px calc(80px + env(safe-area-inset-bottom));', html)
+        self.assertIn('scroll-padding-bottom: calc(80px + env(safe-area-inset-bottom));', html)
+        self.assertIn('.nav-item:focus-visible', html)
+        self.assertIn('function setActiveSectionNav(id)', html)
+        self.assertIn("link.setAttribute('aria-current', 'location')", html)
+        self.assertIn("link.removeAttribute('aria-current')", html)
+        self.assertIn('let explicitlySelectedNavSectionId = null;', html)
+        self.assertIn('function clearExplicitNavSelectionOnScrollGesture(event)', html)
+        self.assertIn("window.addEventListener('touchmove', clearExplicitNavSelectionOnScrollGesture", html)
+        self.assertIn('const horizontalDistance = Math.abs(touch.clientX - start.x);', html)
+        self.assertIn('function syncExplicitNavSelectionFromHash()', html)
+        self.assertIn('syncExplicitNavSelectionFromHash();', html)
+        self.assertIn("window.addEventListener('hashchange', syncExplicitNavSelectionFromHash)", html)
+        self.assertIn('const navSectionIds = new Set(', html)
+        self.assertIn('function updateActiveSectionNavFromViewport()', html)
+        self.assertIn('const rect = section.getBoundingClientRect();', html)
+        self.assertIn('const atDocumentBottom = window.scrollY > 0', html)
+        self.assertIn("window.addEventListener('scroll', updateActiveSectionNavFromViewport, { passive: true });", html)
+
     def test_favicon_route_returns_svg_icon(self):
         response = self.client.get('/favicon.ico')
         self.assertEqual(response.status_code, 200)
