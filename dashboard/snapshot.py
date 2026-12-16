@@ -17,7 +17,7 @@ from . import config as dashboard_config
 from .config import display_path, opencode_source_status
 from .intervals import resolve_bounds
 from .pricing import chart_color, estimate_cost, normalize_model
-from .codex_loader import clear_codex_loader_cache, load_codex_snapshot
+from .codex_loader import clear_codex_loader_cache, load_codex_snapshot, rollout_freshness_bucket
 from .cursor import aggregate_cursor_models, cursor_overview, cursor_records
 from .hermes import aggregate_hermes_models, hermes_overview, hermes_records
 from .sources import get_db
@@ -107,6 +107,7 @@ def _snapshot_key(
         start_ms,
         end_ms,
         _snapshot_relative_range_bucket(days, start_ms, end_ms),
+        rollout_freshness_bucket(),
         *_sqlite_live_signatures(dashboard_config.DB_PATH),
         *_sqlite_live_signatures(dashboard_config.CODEX_STATE_PATH),
         _file_signature(dashboard_config.CODEX_SESSIONS_DIR),

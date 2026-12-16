@@ -15,6 +15,10 @@ MAX_CACHE_ENTRIES = 8192
 MAX_CACHE_BYTES = 128 * 1024 * 1024
 MAX_EVENT_CACHE_BYTES = 4 * 1024 * 1024
 COMMIT_EVERY_WRITES = 32
+# Commit completed entries on a bounded interval so a killed worker keeps its progress.
+COMMIT_EVERY_SECONDS = 0.25
+# Re-validate cached rollout files after this long even if their stat signature is unchanged.
+CACHE_ENTRY_TTL_SECONDS = 300
 # Leave timezone-conversion headroom for downstream local datetime formatting.
 MAX_TIMESTAMP_MS = 253_370_764_799_999
 _TABLE = "rollout_usage"
@@ -78,6 +82,7 @@ class CodexRolloutCache:
         self.path = Path(path).expanduser() if path else None
         self._connection: sqlite3.Connection | None = None
         self._pending_writes = 0
+        self._last_commit = time.monotonic()
         self._entry_count = 0
         self._event_bytes = 0
         if self.path is None:
@@ -150,9 +155,30 @@ class CodexRolloutCache:
             self._entry_count -= 1
             self._event_bytes -= int(row[0] or 0)
             self._pending_writes += 1
-            self._prune_if_needed(force=self._pending_writes >= COMMIT_EVERY_WRITES)
+            self._maybe_commit()
         except sqlite3.Error:
             self._disable()
+
+    def _maybe_commit(self, *, force: bool = False) -> None:
+        """Commit completed entries on a bounded write or time interval."""
+        if self._pending_writes and (
+            force
+            or self._pending_writes >= COMMIT_EVERY_WRITES
+            or time.monotonic() - self._last_commit >= COMMIT_EVERY_SECONDS
+        ):
+            self._commit_pending()
+
+    def _commit_pending(self) -> None:
+        connection = self._connection
+        if connection is None or not self._pending_writes:
+            return
+        try:
+            connection.commit()
+        except sqlite3.Error:
+            self._disable()
+            return
+        self._pending_writes = 0
+        self._last_commit = time.monotonic()
 
     def _prune_if_needed(self, *, force: bool = False) -> None:
         connection = self._connection
@@ -165,9 +191,7 @@ class CodexRolloutCache:
                 f"SELECT COUNT(*), COALESCE(SUM(length(events_json)), 0) FROM {_TABLE}"
             ).fetchone()
             if self._entry_count <= MAX_CACHE_ENTRIES and self._event_bytes <= MAX_CACHE_BYTES:
-                if force and self._pending_writes:
-                    connection.commit()
-                    self._pending_writes = 0
+                self._maybe_commit(force=force)
                 return
             rows = connection.execute(
                 f"SELECT path, length(events_json) FROM {_TABLE} ORDER BY parsed_at_ns DESC, path DESC"
@@ -219,7 +243,14 @@ class CodexRolloutCache:
                 self._event_bytes -= int(previous[0] or 0)
             self._event_bytes += len(events_json)
             self._pending_writes += 1
-            self._prune_if_needed(force=self._pending_writes >= COMMIT_EVERY_WRITES)
+            if (
+                self._entry_count > MAX_CACHE_ENTRIES
+                or self._event_bytes > MAX_CACHE_BYTES
+                or self._pending_writes >= COMMIT_EVERY_WRITES
+                or time.monotonic() - self._last_commit >= COMMIT_EVERY_SECONDS
+            ):
+                # Re-query counts so concurrent cache instances still prune together.
+                self._prune_if_needed(force=True)
         except sqlite3.Error:
             self._disable()
 
@@ -252,7 +283,7 @@ class CodexRolloutCache:
         try:
             cached = connection.execute(
                 f"""
-                SELECT device, inode, size, mtime_ns, ctime_ns, events_json
+                SELECT device, inode, size, mtime_ns, ctime_ns, events_json, parsed_at_ns
                 FROM {_TABLE} WHERE path = ?
                 """,
                 (cache_key,),
@@ -261,7 +292,11 @@ class CodexRolloutCache:
             self._disable()
             return self._parse_safely(source_path, parser)
 
-        if cached is not None and tuple(cached[:5]) == signature:
+        if (
+            cached is not None
+            and tuple(cached[:5]) == signature
+            and time.time_ns() - int(cached[6]) < CACHE_ENTRY_TTL_SECONDS * 1_000_000_000
+        ):
             try:
                 events = json.loads(cached[5])
             except (TypeError, ValueError, RecursionError):
@@ -308,4 +343,5 @@ class CodexRolloutCache:
         except sqlite3.Error:
             pass
         finally:
+            self._commit_pending()
             self._disable()

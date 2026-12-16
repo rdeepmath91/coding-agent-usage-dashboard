@@ -834,6 +834,33 @@ class DashboardApiTests(unittest.TestCase):
 
         self.assertFalse(rollout_sigs.called)
 
+    def test_overview_refreshes_codex_after_rollout_only_change(self):
+        self._write_codex_fixture(thread_id="codex-rollout-only")
+        dashboard_snapshot.clear_dashboard_snapshot_cache()
+        dashboard_codex_loader.clear_codex_loader_cache()
+
+        first = self.client.get('/api/overview?days=30').get_json()
+        self.assertGreater(first['total_tokens'], 0)
+
+        appended = {
+            "timestamp_ms": int(time.time() * 1000) - 30000,
+            "total": {"input_tokens": 1700, "cached_input_tokens": 450, "output_tokens": 300},
+            "delta": {"input_tokens": 200, "cached_input_tokens": 50, "output_tokens": 75},
+        }
+        with self.codex_rollout_path.open("a", encoding="utf-8") as handle:
+            handle.write(self._codex_event_line(appended) + "\n")
+
+        # Same range, same state DB: only the rollout changed.
+        same_key = self.client.get('/api/overview?days=30').get_json()
+        self.assertEqual(same_key['total_tokens'], first['total_tokens'])
+
+        # After the bounded freshness window, the append is reflected.
+        future_bucket = dashboard_codex_loader.rollout_freshness_bucket() + 1000
+        with mock.patch.object(dashboard_codex_loader, "rollout_freshness_bucket", return_value=future_bucket), \
+                mock.patch.object(dashboard_snapshot, "rollout_freshness_bucket", return_value=future_bucket):
+            refreshed = self.client.get('/api/overview?days=30').get_json()
+        self.assertGreater(refreshed['total_tokens'], first['total_tokens'])
+
     def test_overview_returns_partial_when_codex_loader_times_out(self):
         self._write_codex_fixture()
         dashboard_snapshot.clear_dashboard_snapshot_cache()
@@ -1947,6 +1974,65 @@ class DashboardApiTests(unittest.TestCase):
         finally:
             conn.close()
         self.assertEqual(oversized_count, 0)
+
+    def test_codex_rollout_cache_commits_completed_entries_before_kill(self):
+        cache_path = Path(self.tmpdir.name) / "partial-progress.sqlite3"
+        first_rollout = Path(self.tmpdir.name) / "first-rollout.jsonl"
+        first_rollout.write_text("first", encoding="utf-8")
+        first_events = [{"timestamp_ms": 100, "total": {"raw_input_tokens": 1, "output_tokens": None, "cache_read_tokens": None}, "delta": None, "response_id": None, "kind": "task_complete"}]
+
+        with mock.patch.object(
+            dashboard_codex_rollout_cache,
+            "COMMIT_EVERY_SECONDS",
+            0,
+        ):
+            with dashboard_codex_rollout_cache.CodexRolloutCache(cache_path) as cache:
+                cache.get_or_parse(first_rollout, lambda _path: first_events)
+                # Worker is killed mid-run: no close(), no 32-write threshold.
+                cache._maybe_commit(force=True)
+                cache._disable()
+
+        conn = sqlite3.connect(cache_path)
+        try:
+            committed = conn.execute("SELECT COUNT(*) FROM rollout_usage").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(committed, 1)
+
+        parser_calls = []
+        with dashboard_codex_rollout_cache.CodexRolloutCache(cache_path) as cache:
+            reused = cache.get_or_parse(
+                first_rollout,
+                lambda path: parser_calls.append(path) or [],
+            )
+        self.assertEqual(reused, first_events)
+        self.assertEqual(parser_calls, [])
+
+    def test_codex_rollout_cache_revalidates_entries_after_ttl(self):
+        cache_path = Path(self.tmpdir.name) / "ttl.sqlite3"
+        rollout_path = Path(self.tmpdir.name) / "ttl-rollout.jsonl"
+        rollout_path.write_text("original", encoding="utf-8")
+        cached_events = [{"timestamp_ms": 200, "total": None, "delta": None, "response_id": None, "kind": "task_complete"}]
+        fresh_events = [{"timestamp_ms": 300, "total": None, "delta": None, "response_id": None, "kind": "task_complete"}]
+
+        with dashboard_codex_rollout_cache.CodexRolloutCache(cache_path) as cache:
+            self.assertEqual(cache.get_or_parse(rollout_path, lambda _path: cached_events), cached_events)
+
+        conn = sqlite3.connect(cache_path)
+        try:
+            conn.execute(
+                "UPDATE rollout_usage SET parsed_at_ns = ?",
+                (time.time_ns() - (dashboard_codex_rollout_cache.CACHE_ENTRY_TTL_SECONDS + 1) * 1_000_000_000,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        parser_calls = []
+        with dashboard_codex_rollout_cache.CodexRolloutCache(cache_path) as cache:
+            result = cache.get_or_parse(rollout_path, lambda path: parser_calls.append(path) or fresh_events)
+        self.assertEqual(result, fresh_events)
+        self.assertEqual(parser_calls, [str(rollout_path)])
 
     def test_codex_rollout_cache_failure_falls_back_to_parser(self):
         cache_path = Path(self.tmpdir.name) / "cache-path-is-a-directory"
