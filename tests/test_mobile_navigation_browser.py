@@ -321,6 +321,65 @@ class MobileNavigationBrowserTests(unittest.TestCase):
                 finally:
                     context.close()
 
+    def test_usage_hash_entry_keeps_mobile_table_scroll_hints(self):
+        for width in (320, 390):
+            with self.subTest(width=width):
+                context, page = self.open_page(
+                    width, mobile=True, initial_hash="usage"
+                )
+                try:
+                    page.wait_for_url("**#usage")
+                    page.wait_for_function(
+                        """() => {
+                            const heading = document.querySelector('#usage h2');
+                            const nav = document.querySelector('.mobile-nav');
+                            if (!heading || !nav) return false;
+                            return heading.getBoundingClientRect().bottom
+                                <= nav.getBoundingClientRect().top;
+                        }"""
+                    )
+                    usage_link = page.locator(
+                        'nav.mobile-nav [data-nav="usage"]'
+                    )
+                    self.assertEqual(
+                        usage_link.get_attribute("aria-current"), "location"
+                    )
+
+                    for scroller_selector, hint_id in (
+                        ("#models .table-scroll", "model-table-scroll-hint"),
+                        ("#usage .table-scroll", "history-table-scroll-hint"),
+                    ):
+                        scroller = page.locator(scroller_selector)
+                        hint = page.locator(f"#{hint_id}")
+                        self.assertTrue(hint.is_visible())
+                        self.assertEqual(
+                            scroller.get_attribute("aria-describedby"), hint_id
+                        )
+                        dimensions = scroller.evaluate(
+                            "el => ({client: el.clientWidth, content: el.scrollWidth})"
+                        )
+                        self.assertGreater(dimensions["content"], dimensions["client"])
+                        self.assertIn("Scroll right", hint.inner_text())
+                        scroller.evaluate("el => { el.scrollLeft = el.scrollWidth; }")
+                        page.wait_for_function(
+                            "hintId => document.getElementById(hintId).textContent.includes('Scroll left')",
+                            arg=hint_id,
+                        )
+                        scroller.evaluate("el => { el.scrollLeft = 0; }")
+                        page.wait_for_function(
+                            "hintId => document.getElementById(hintId).textContent.includes('Scroll right')",
+                            arg=hint_id,
+                        )
+                        self.assertEqual(
+                            usage_link.get_attribute("aria-current"), "location"
+                        )
+
+                    self.save_viewport_screenshot(
+                        page, f"mobile-{width}-usage-table-scroll-hints"
+                    )
+                finally:
+                    context.close()
+
     def test_models_selection_wins_equal_bottom_scroll_limit_until_user_scrolls(self):
         for width in (320, 390, 1280):
             with self.subTest(width=width):
@@ -353,18 +412,29 @@ class MobileNavigationBrowserTests(unittest.TestCase):
                             selected: explicitlySelectedNavSectionId
                         }})"""
                     )
-                    self.assertGreaterEqual(
-                        nav_state["scrollY"] + nav_state["viewport"],
-                        nav_state["scrollHeight"] - 1,
-                        nav_state,
-                    )
                     self.assertEqual(nav_state["current"], "models", nav_state)
+                    self.assertEqual(nav_state["selected"], "models", nav_state)
                     model_heading = page.get_by_role("heading", name="Model Breakdown")
                     heading_rect = model_heading.evaluate(
                         "element => element.getBoundingClientRect().toJSON()"
                     )
                     self.assertGreaterEqual(heading_rect["top"], 0, heading_rect)
                     self.assertLessEqual(heading_rect["bottom"], 844, heading_rect)
+                    page.evaluate(
+                        "window.scrollTo(0, document.documentElement.scrollHeight)"
+                    )
+                    page.wait_for_function(
+                        "() => window.scrollY + window.innerHeight >= "
+                        "document.documentElement.scrollHeight - 1"
+                    )
+                    page.wait_for_function(
+                        f"""() => document.querySelector(
+                            '{nav_selector} [data-nav="models"]'
+                        )?.getAttribute('aria-current') === 'location'"""
+                    )
+                    self.assertEqual(
+                        page.evaluate("explicitlySelectedNavSectionId"), "models"
+                    )
                     scroll_y = page.evaluate("window.scrollY")
                     if mobile:
                         model_heading.tap()

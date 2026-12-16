@@ -740,6 +740,21 @@
     overflow-x: auto;
     -webkit-overflow-scrolling: touch;
   }
+  .table-scroll:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
+  }
+  .table-scroll-hint {
+    display: block;
+    margin-top: 6px;
+    color: var(--text-tertiary);
+    font-size: 11px;
+    text-align: right;
+  }
+  .table-scroll-hint[hidden] { display: none; }
+  .mobile-label,
+  .mobile-identity-tool,
+  .mobile-session-identity { display: none; }
 
   .data-table {
     width: 100%;
@@ -766,6 +781,7 @@
   }
   .data-table .date-cell,
   .data-table .tool-cell { white-space: nowrap; }
+  .data-table .model-label { white-space: normal; }
   .data-table .title-cell { min-width: 220px; }
   .data-table tr:hover td { background: var(--bg-tertiary); }
   .data-table tr.model-filter-row.active td {
@@ -1030,7 +1046,71 @@
     .data-table .num,
     .data-table .date-cell,
     .data-table .tool-cell { white-space: nowrap; overflow-wrap: normal; word-break: normal; }
-    .data-table .model-cell { min-width: 12rem; overflow-wrap: anywhere; }
+    .data-table .desktop-identity-column { display: none; }
+    .data-table .mobile-label { display: inline; }
+    .data-table .desktop-label { display: none; }
+    .data-table .model-identity-cell,
+    .data-table .session-identity-cell {
+      position: sticky;
+      inset-inline-start: 0;
+      z-index: 2;
+      background: var(--bg-primary);
+      white-space: normal;
+      overflow-wrap: normal;
+    }
+    .data-table th.model-identity-cell,
+    .data-table th.session-identity-cell { z-index: 3; }
+    .data-table .model-identity-cell {
+      width: 156px;
+      min-width: 156px;
+      max-width: 156px;
+    }
+    .data-table .session-identity-cell {
+      width: 168px;
+      min-width: 168px;
+      max-width: 168px;
+    }
+    .data-table tr:hover .model-identity-cell,
+    .data-table tr:hover .session-identity-cell { background: var(--bg-tertiary); }
+    .data-table tr.model-filter-row.active .model-identity-cell {
+      background: linear-gradient(rgb(33 150 243 / 0.1), rgb(33 150 243 / 0.1)), var(--bg-primary);
+    }
+    .data-table .session-identity-cell > .desktop-session-tool { display: none; }
+    .data-table .model-cell { min-width: 0; overflow-wrap: normal; }
+    .data-table .model-label { display: block; overflow-wrap: break-word; }
+    .data-table .mobile-identity-tool { display: inline-flex; margin-bottom: 6px; }
+    .data-table .model-identity-cell .chart-focus-button {
+      display: block;
+      min-height: 24px;
+      margin: 6px 0 0;
+      padding: 5px 8px;
+      white-space: normal;
+    }
+    .data-table .mobile-session-identity {
+      display: grid;
+      gap: 4px;
+      white-space: normal;
+    }
+    .data-table .mobile-session-identity .session-date {
+      color: var(--text-secondary);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      white-space: nowrap;
+    }
+    .data-table .mobile-session-identity .session-model {
+      color: var(--text-primary);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      overflow-wrap: break-word;
+    }
+    .data-table .mobile-session-identity .session-title {
+      color: var(--text-secondary);
+      font-size: 12px;
+      line-height: 1.4;
+      overflow-wrap: break-word;
+    }
+    .table-scroll-hint { display: block; }
+    .table-scroll-hint[hidden] { display: none; }
     .data-table .title-cell { min-width: 220px; overflow-wrap: break-word; }
   }
 </style>
@@ -1177,12 +1257,12 @@
     <section class="table-section" id="models">
       <h2>Model Breakdown</h2>
       <div class="subtitle">Rows show canonical totals: non-cache input + output. Ranking and chart use effective volume including cache. API-equivalent cost is priced from matched provider rates.</div>
-      <div class="table-scroll" role="region" aria-label="Model breakdown table" tabindex="0">
-        <table class="data-table">
+      <div class="table-scroll" role="region" aria-label="Model breakdown table" aria-describedby="model-table-scroll-hint" tabindex="0" data-scroll-hint="model-table-scroll-hint">
+        <table class="data-table model-breakdown-table">
           <thead>
             <tr>
-              <th>Tool</th>
-              <th>Model</th>
+              <th class="desktop-identity-column">Tool</th>
+              <th class="model-identity-cell"><span class="desktop-label">Model</span><span class="mobile-label">Tool / Model</span></th>
               <th class="num">Sessions</th>
               <th class="num" title="Non-cache input + output; cache read/write shown separately. Effective volume incl. cache drives ranking.">Total Tokens</th>
               <th class="num" title="Non-cache prompt/context input. Raw provider usage may include cache reads; this dashboard subtracts cache read when needed for consistency. Cache read is reported in its own column.">Input</th>
@@ -1192,34 +1272,36 @@
             </tr>
           </thead>
           <tbody id="model-table-body">
-            <tr><td colspan="8" style="text-align:center;color:var(--text-tertiary);padding:40px;">Loading…</td></tr>
+            <tr><td colspan="8" data-desktop-colspan="8" data-mobile-colspan="7" style="text-align:center;color:var(--text-tertiary);padding:40px;">Loading…</td></tr>
           </tbody>
         </table>
       </div>
+      <p class="table-scroll-hint" id="model-table-scroll-hint" hidden>Scroll right for more metrics →</p>
     </section>
 
     <!-- Usage History -->
     <section class="table-section" id="usage" style="margin-top:40px;">
       <h2>Usage History</h2>
       <div class="subtitle">Recent coding-agent sessions. Tokens = non-cache input + output; cache is tracked separately in summaries.</div>
-      <div class="table-scroll" role="region" aria-label="Usage history table" tabindex="0">
-        <table class="data-table">
+      <div class="table-scroll" role="region" aria-label="Usage history table" aria-describedby="history-table-scroll-hint" tabindex="0" data-scroll-hint="history-table-scroll-hint">
+        <table class="data-table usage-history-table">
           <thead>
             <tr>
-              <th>Tool</th>
-              <th class="date-cell">Date</th>
-              <th>Model</th>
-              <th>Title</th>
+              <th class="session-identity-cell"><span class="desktop-label">Tool</span><span class="mobile-label">Session</span></th>
+              <th class="date-cell desktop-identity-column">Date</th>
+              <th class="desktop-identity-column">Model</th>
+              <th class="desktop-identity-column">Title</th>
               <th class="num" title="Non-cache input + output">Tokens</th>
               <th class="num" title="Non-cache prompt/context input">Non-cache Input</th>
               <th class="num">Output</th>
             </tr>
           </thead>
           <tbody id="history-table-body">
-            <tr><td colspan="7" style="text-align:center;color:var(--text-tertiary);padding:40px;">Loading…</td></tr>
+            <tr><td colspan="7" data-desktop-colspan="7" data-mobile-colspan="4" style="text-align:center;color:var(--text-tertiary);padding:40px;">Loading…</td></tr>
           </tbody>
         </table>
       </div>
+      <p class="table-scroll-hint" id="history-table-scroll-hint" hidden>Scroll right for more metrics →</p>
     </section>
 
     <div class="footer">
@@ -1283,17 +1365,60 @@ function clearNode(node) {
   node.replaceChildren();
 }
 
-function makeTableEmptyState(tbody, colspan, message) {
+function makeTableEmptyState(tbody, colspan, message, mobileColspan = colspan) {
   clearNode(tbody);
   const row = document.createElement('tr');
   const cell = document.createElement('td');
   cell.colSpan = colspan;
+  cell.dataset.desktopColspan = String(colspan);
+  cell.dataset.mobileColspan = String(mobileColspan);
   cell.style.textAlign = 'center';
   cell.style.color = 'var(--text-tertiary)';
   cell.style.padding = '40px';
   cell.textContent = message;
   row.appendChild(cell);
   tbody.appendChild(row);
+  updateTableScrollHints();
+}
+
+function updateTableScrollHint(scroller, hint) {
+  const maxScroll = Math.max(0, scroller.scrollWidth - scroller.clientWidth);
+  const canScroll = maxScroll > 1;
+  hint.hidden = !canScroll;
+  if (!canScroll) {
+    scroller.removeAttribute('aria-describedby');
+    return;
+  }
+  scroller.setAttribute('aria-describedby', hint.id);
+  const atStart = scroller.scrollLeft <= 1;
+  const atEnd = maxScroll - scroller.scrollLeft <= 1;
+  hint.textContent = atStart
+    ? 'Scroll right for more metrics →'
+    : atEnd
+    ? '← Scroll left for more metrics'
+    : '← Scroll for more metrics →';
+}
+
+function updateTableScrollHints() {
+  const isMobile = window.matchMedia('(max-width: 800px)').matches;
+  document.querySelectorAll('.data-table td[data-desktop-colspan][data-mobile-colspan]').forEach(cell => {
+    const colspan = Number(isMobile ? cell.dataset.mobileColspan : cell.dataset.desktopColspan);
+    if (Number.isInteger(colspan) && colspan > 0) cell.colSpan = colspan;
+  });
+  document.querySelectorAll('.table-scroll[data-scroll-hint]').forEach(scroller => {
+    const hint = document.getElementById(scroller.dataset.scrollHint);
+    if (hint) updateTableScrollHint(scroller, hint);
+  });
+}
+
+function bindTableScrollHints() {
+  document.querySelectorAll('.table-scroll[data-scroll-hint]').forEach(scroller => {
+    if (scroller.dataset.scrollHintBound === 'true') return;
+    scroller.addEventListener('scroll', updateTableScrollHints, { passive: true });
+    scroller.dataset.scrollHintBound = 'true';
+  });
+  window.addEventListener('resize', updateTableScrollHints);
+  updateTableScrollHints();
 }
 
 function createToolPill({ tool, toolColor, sourcePath }) {
@@ -2163,11 +2288,11 @@ function renderModelTable(models = currentModels) {
   const tbody = document.getElementById('model-table-body');
   const visibleModels = modelsForCurrentFocus(models);
   if (!models.length) {
-    makeTableEmptyState(tbody, 8, 'No data');
+    makeTableEmptyState(tbody, 8, 'No data', 7);
     return;
   }
   if (!visibleModels.length) {
-    makeTableEmptyState(tbody, 8, selectedChartToolLabel ? `No ${selectedChartToolLabel} models in this range` : 'No focused model data');
+    makeTableEmptyState(tbody, 8, selectedChartToolLabel ? `No ${selectedChartToolLabel} models in this range` : 'No focused model data', 7);
     return;
   }
 
@@ -2180,7 +2305,7 @@ function renderModelTable(models = currentModels) {
     row.classList.toggle('active', selectedChartModelId === m.chart_model_id);
 
     const toolCell = document.createElement('td');
-    toolCell.className = 'tool-cell';
+    toolCell.className = 'tool-cell desktop-identity-column';
     toolCell.appendChild(createToolPill({
       tool: m.tool,
       toolColor: m.tool_color,
@@ -2188,9 +2313,19 @@ function renderModelTable(models = currentModels) {
     }));
 
     const modelCell = document.createElement('td');
-    modelCell.className = 'model-cell';
-    modelCell.appendChild(createLegendDot(m.color));
-    modelCell.append(document.createTextNode(` ${m.rank}. ${m.label}`));
+    modelCell.className = 'model-cell model-identity-cell';
+    const mobileToolPill = createToolPill({
+      tool: m.tool,
+      toolColor: m.tool_color,
+      sourcePath: m.source_path,
+    });
+    mobileToolPill.classList.add('mobile-identity-tool');
+    modelCell.appendChild(mobileToolPill);
+    const modelLabel = document.createElement('span');
+    modelLabel.className = 'model-label';
+    modelLabel.appendChild(createLegendDot(m.color));
+    modelLabel.append(document.createTextNode(` ${m.rank}. ${m.label}`));
+    modelCell.appendChild(modelLabel);
 
     const focusButton = document.createElement('button');
     focusButton.type = 'button';
@@ -2254,6 +2389,7 @@ function renderModelTable(models = currentModels) {
   });
   bindModelFilterButtons(tbody);
   updateChartFilterUi();
+  updateTableScrollHints();
 }
 
 async function loadDaily(refreshId = rangeRefreshId, query = rangeQuery()) {
@@ -2655,7 +2791,7 @@ async function loadHistory(refreshId = rangeRefreshId, query = rangeQuery()) {
 
     const tbody = document.getElementById('history-table-body');
     if (!sessions.length) {
-      makeTableEmptyState(tbody, 7, 'No sessions');
+      makeTableEmptyState(tbody, 7, 'No sessions', 4);
       return;
     }
 
@@ -2664,26 +2800,47 @@ async function loadHistory(refreshId = rangeRefreshId, query = rangeQuery()) {
       const row = document.createElement('tr');
 
       const toolCell = document.createElement('td');
-      toolCell.className = 'tool-cell';
-      toolCell.appendChild(createToolPill({
+      toolCell.className = 'tool-cell session-identity-cell';
+      const desktopToolPill = createToolPill({
+        tool: s.tool,
+        toolColor: s.tool_color,
+        sourcePath: s.source_path,
+      });
+      desktopToolPill.classList.add('desktop-session-tool');
+      toolCell.appendChild(desktopToolPill);
+
+      const mobileIdentity = document.createElement('div');
+      mobileIdentity.className = 'mobile-session-identity';
+      mobileIdentity.appendChild(createToolPill({
         tool: s.tool,
         toolColor: s.tool_color,
         sourcePath: s.source_path,
       }));
+      const mobileDate = document.createElement('span');
+      mobileDate.className = 'session-date';
+      mobileDate.textContent = s.created || '—';
+      const mobileModel = document.createElement('span');
+      mobileModel.className = 'session-model';
+      mobileModel.textContent = s.model || 'Unknown';
+      const mobileTitle = document.createElement('span');
+      mobileTitle.className = 'session-title';
+      mobileTitle.textContent = s.title || '(untitled)';
+      mobileIdentity.append(mobileDate, mobileModel, mobileTitle);
+      toolCell.appendChild(mobileIdentity);
 
       const createdCell = document.createElement('td');
-      createdCell.className = 'date-cell';
+      createdCell.className = 'date-cell desktop-identity-column';
       createdCell.style.fontFamily = 'var(--font-mono)';
       createdCell.style.fontSize = '12px';
       createdCell.textContent = s.created || '—';
 
       const modelCell = document.createElement('td');
-      modelCell.className = 'model-cell';
+      modelCell.className = 'model-cell desktop-identity-column';
       modelCell.style.fontSize = '12px';
       modelCell.textContent = s.model || 'Unknown';
 
       const titleCell = document.createElement('td');
-      titleCell.className = 'title-cell';
+      titleCell.className = 'title-cell desktop-identity-column';
       titleCell.style.maxWidth = '350px';
       titleCell.style.overflow = 'hidden';
       titleCell.style.textOverflow = 'ellipsis';
@@ -2706,6 +2863,7 @@ async function loadHistory(refreshId = rangeRefreshId, query = rangeQuery()) {
       row.append(toolCell, createdCell, modelCell, titleCell, totalCell, inputCell, outputCell);
       tbody.appendChild(row);
     });
+    updateTableScrollHints();
   } catch(e) {
     if (!isCurrentRangeRefresh(refreshId)) return;
     console.error('history', e);
@@ -2847,6 +3005,7 @@ document.addEventListener('keydown', event => {
 // ── Init ────────────────────────────────────────────────────────────────────
 loadAppVersion();
 updateRangeStatus();
+bindTableScrollHints();
 loadAll().then(alignSelectedNavFragmentAfterInitialLoad);
 
 // Auto-refresh every 60s
