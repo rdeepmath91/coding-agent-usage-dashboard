@@ -2014,8 +2014,8 @@ class DashboardApiTests(unittest.TestCase):
         cache_path = Path(self.tmpdir.name) / "ttl.sqlite3"
         rollout_path = Path(self.tmpdir.name) / "ttl-rollout.jsonl"
         rollout_path.write_text("original", encoding="utf-8")
-        cached_events = [{"timestamp_ms": 200, "total": None, "delta": None, "response_id": None, "kind": "task_complete"}]
-        fresh_events = [{"timestamp_ms": 300, "total": None, "delta": None, "response_id": None, "kind": "task_complete"}]
+        cached_events = [{"timestamp_ms": 200, "total": {"raw_input_tokens": 5, "output_tokens": None, "cache_read_tokens": None}, "delta": None, "response_id": None, "kind": "task_complete"}]
+        fresh_events = [{"timestamp_ms": 300, "total": {"raw_input_tokens": 7, "output_tokens": None, "cache_read_tokens": None}, "delta": None, "response_id": None, "kind": "task_complete"}]
 
         with dashboard_codex_rollout_cache.CodexRolloutCache(cache_path) as cache:
             self.assertEqual(cache.get_or_parse(rollout_path, lambda _path: cached_events), cached_events)
