@@ -12,13 +12,19 @@ from typing import Callable
 
 CACHE_SCHEMA_VERSION = 1
 MAX_CACHE_ENTRIES = 8192
-MAX_CACHE_BYTES = 128 * 1024 * 1024
-MAX_EVENT_CACHE_BYTES = 4 * 1024 * 1024
+# Sized for real local corpora: a single 2.5 GB rollout can produce >4 MB of
+# parsed events, and dropping those entries re-parses GBs on every request.
+# Measured on a 15 GB corpus: warm 30-day pass 642s at a 4 MB entry cap vs 22s at 64 MB.
+MAX_EVENT_CACHE_BYTES = 64 * 1024 * 1024
+MAX_CACHE_BYTES = 512 * 1024 * 1024
 COMMIT_EVERY_WRITES = 32
 # Commit completed entries on a bounded interval so a killed worker keeps its progress.
 COMMIT_EVERY_SECONDS = 0.25
 # Re-validate cached rollout files after this long even if their stat signature is unchanged.
-CACHE_ENTRY_TTL_SECONDS = 300
+# Rollouts are append-only, so size/mtime/ctime already catch every append; this TTL only
+# guards against writes that preserve all three. It must stay far longer than one full
+# corpus pass (minutes on large corpora), or the pass invalidates its own entries.
+CACHE_ENTRY_TTL_SECONDS = 24 * 60 * 60
 # Leave timezone-conversion headroom for downstream local datetime formatting.
 MAX_TIMESTAMP_MS = 253_370_764_799_999
 _TABLE = "rollout_usage"
