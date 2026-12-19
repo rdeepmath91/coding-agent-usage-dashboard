@@ -15,14 +15,15 @@ from pathlib import Path
 
 from . import config
 from .config import display_path
-from .codex_rollout_cache import CACHE_ENTRY_TTL_SECONDS, CodexRolloutCache, MAX_TIMESTAMP_MS
+from .codex_rollout_cache import CodexRolloutCache, MAX_TIMESTAMP_MS
 from .intervals import resolve_bounds
 from .pricing import estimate_cost, normalize_model, normalize_provider_model, pricing_model_resolution
 from .token_metrics import effective_token_total
 
-# Rollout-backed totals are only reused for this long; older snapshots re-read the
-# (metadata-cached) rollouts so appends are reflected without a state-db write.
-ROLLOUT_FRESHNESS_SECONDS = CACHE_ENTRY_TTL_SECONDS
+# Rollout-backed results are only reused for this long; older snapshots re-read the
+# (signature-cached) rollouts so appends are reflected without a state-db write. This is
+# result freshness, independent of how long parsed cache entries stay revalidatable.
+ROLLOUT_FRESHNESS_SECONDS = 300
 
 
 def _safe_int(value, default: int | None = 0) -> int | None:

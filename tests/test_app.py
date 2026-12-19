@@ -1978,26 +1978,28 @@ class DashboardApiTests(unittest.TestCase):
     def test_codex_rollout_cache_commits_completed_entries_before_kill(self):
         cache_path = Path(self.tmpdir.name) / "partial-progress.sqlite3"
         first_rollout = Path(self.tmpdir.name) / "first-rollout.jsonl"
+        slow_rollout = Path(self.tmpdir.name) / "slow-rollout.jsonl"
         first_rollout.write_text("first", encoding="utf-8")
+        slow_rollout.write_text("slow", encoding="utf-8")
         first_events = [{"timestamp_ms": 100, "total": {"raw_input_tokens": 1, "output_tokens": None, "cache_read_tokens": None}, "delta": None, "response_id": None, "kind": "task_complete"}]
+        seen_during_parse = []
 
-        with mock.patch.object(
-            dashboard_codex_rollout_cache,
-            "COMMIT_EVERY_SECONDS",
-            0,
-        ):
-            with dashboard_codex_rollout_cache.CodexRolloutCache(cache_path) as cache:
-                cache.get_or_parse(first_rollout, lambda _path: first_events)
-                # Worker is killed mid-run: no close(), no 32-write threshold.
-                cache._maybe_commit(force=True)
-                cache._disable()
+        cache = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
+        cache.get_or_parse(first_rollout, lambda _path: first_events)
 
-        conn = sqlite3.connect(cache_path)
-        try:
-            committed = conn.execute("SELECT COUNT(*) FROM rollout_usage").fetchone()[0]
-        finally:
-            conn.close()
-        self.assertEqual(committed, 1)
+        def killed_parser(_path):
+            # Worker is killed mid-parse: completed work must already be durable.
+            conn = sqlite3.connect(cache_path)
+            try:
+                seen_during_parse.append(conn.execute("SELECT COUNT(*) FROM rollout_usage").fetchone()[0])
+            finally:
+                conn.close()
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            cache.get_or_parse(slow_rollout, killed_parser)
+        cache._disable()
+        self.assertEqual(seen_during_parse, [1])
 
         parser_calls = []
         with dashboard_codex_rollout_cache.CodexRolloutCache(cache_path) as cache:

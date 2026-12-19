@@ -312,6 +312,9 @@ class CodexRolloutCache:
                     return events
                 self._delete(cache_key)
 
+        # A parse can be long (minutes for giant rollouts) and the worker can be
+        # killed mid-parse, so make completed work durable before starting it.
+        self._maybe_commit(force=True)
         try:
             events = parser(source_path)
         except OSError:
