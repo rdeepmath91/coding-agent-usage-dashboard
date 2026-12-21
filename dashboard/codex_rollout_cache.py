@@ -662,7 +662,13 @@ class CodexRolloutCache:
                             os.chmod(str(self.path) + suffix, 0o600, follow_symlinks=False)
                         except OSError:
                             pass
-            connection = sqlite3.connect(self.path, timeout=0.1)
+            try:
+                connection = sqlite3.connect(self.path, timeout=0.1)
+            except sqlite3.Error:
+                # Do not leak the guard if the read-write open itself fails.
+                if guard is not None:
+                    guard.close()
+                raise
             self._connection = connection
             self._open_guard = guard
             connection.execute("PRAGMA busy_timeout=100")
