@@ -175,6 +175,9 @@ def _cleared_records_ok(sidecar: Path, database: Path) -> bool:
         db_pages = max(1, db_size // db_page_size)
         with open(sidecar, "rb") as handle:
             data = handle.read(_ZERO_SCAN_LIMIT_BYTES)
+            # Whether the whole file was seen: at a scan limit, nothing after
+            # the read proves anything, so the walk may not treat it as EOF.
+            complete = not handle.read(1)
         first_nonzero = 0
         while first_nonzero < len(data) and data[first_nonzero] == 0:
             first_nonzero += 1
@@ -193,19 +196,19 @@ def _cleared_records_ok(sidecar: Path, database: Path) -> bool:
             if data[:start].count(0) != start:
                 continue
             for page_size in candidates:
-                if _records_plausible(data, start, page_size + 8, db_pages):
+                if _records_plausible(data, start, page_size + 8, db_pages, complete):
                     return True
         return False
     except FileNotFoundError:
         return False
 
 
-def _shm_header_ok(head: bytes) -> bool:
-    """Whether a -shm header looks like a wal-index rather than an unrelated file.
+def _shm_header_ok(path: Path, head: bytes, size: int) -> bool:
+    """Whether a -shm file looks like a wal-index rather than an unrelated file.
 
     The wal-index header is iVersion, unused, iChange, unused, szPage, then
-    three more fields: the version must be SQLite's (or zero for a file it
-    zeroed) and the page size must be a power of two in range. A SQLite
+    three more fields: the version must be SQLite's (or the whole file zero for
+    one it zeroed) and the page size must be a power of two in range. A SQLite
     database, text or other content is refused.
     """
     if len(head) < 16:
@@ -220,9 +223,21 @@ def _shm_header_ok(head: bytes) -> bool:
         order = "big"
     elif head[0:4] == b"\x00" * 4:
         # SQLite zeroed it (or never finished writing): a reader recreates it,
-        # but the whole header region being zero is what proves that. A zero
-        # prefix followed by other content is not a wal-index.
-        return head.count(0) == len(head)
+        # but the whole file being zero is what proves that. A zero prefix
+        # followed by other content is not a wal-index.
+        if head.count(0) != len(head):
+            return False
+        remaining = size - len(head)
+        with open(sidecar, "rb") as handle:
+            handle.seek(len(head))
+            while remaining > 0:
+                chunk = handle.read(min(65536, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                if chunk.count(0) != len(chunk):
+                    return False
+        return True
     else:
         return False
     page_size = int.from_bytes(head[14:16], order)
@@ -233,38 +248,58 @@ def _shm_header_ok(head: bytes) -> bool:
     return 512 <= page_size <= 65536 and page_size % 512 == 0 and page_size & (page_size - 1) == 0
 
 
-def _records_plausible(data: bytes, start: int, stride: int, db_pages: int) -> bool:
+def _records_plausible(data: bytes, start: int, stride: int, db_pages: int, complete: bool) -> bool:
     """Whether everything after start looks like SQLite page records.
 
     Each record is a 4-byte page number followed by one page. SQLite may also
-    write an additional journal segment header at a sector boundary, preceded
-    by zero padding, and may cut the last record short (journal_size_limit).
-    At least one whole record is required; every page number must be plausible,
-    page 1 must carry the SQLite header, segment headers must be consistent
-    with the stride, and any padding must be zero. Anything else is refused.
+    write an additional journal segment header at a sector boundary (and may
+    invalidate an older one by clearing its first magic byte), preceded by zero
+    padding, and may cut the last record short (journal_size_limit). At least
+    one whole record is required; every page number must be plausible, page 1
+    must carry the SQLite header, segment headers must be consistent with the
+    stride and their declared record count, and any padding must be zero.
+    ``complete`` says whether ``data`` is the whole file: a scan limit is not
+    an end of file, so a truncated read proves nothing about what follows.
     """
     position = start
     records = 0
     while position < len(data):
-        if position % 512 == 0 and data[position:position + 8] == _ROLLBACK_JOURNAL_MAGIC:
-            header = data[position:position + 28]
-            if len(header) < 28:
-                # Truncated segment header: acceptable only after a record.
-                return records > 0
-            sector_size = int.from_bytes(header[20:24], "big")
-            page_size = int.from_bytes(header[24:28], "big")
-            original_pages = int.from_bytes(header[16:20], "big")
-            if (
-                sector_size not in _SECTOR_SIZES
-                or page_size != stride - 8
-                or not 0 < original_pages <= db_pages + 1024
-            ):
-                return False
-            position += sector_size
-            continue
+        if position % 512 == 0:
+            magic = data[position:position + 8]
+            if magic == _ROLLBACK_JOURNAL_MAGIC or magic == b"\x00" + _ROLLBACK_JOURNAL_MAGIC[1:]:
+                header = data[position:position + 28]
+                if len(header) < 28:
+                    # Truncated segment header: acceptable only at a real EOF
+                    # after a record.
+                    return records > 0 and complete
+                sector_size = int.from_bytes(header[20:24], "big")
+                page_size = int.from_bytes(header[24:28], "big")
+                original_pages = int.from_bytes(header[16:20], "big")
+                declared = int.from_bytes(header[8:12], "big")
+                if magic[0:1] == b"\x00":
+                    # An older segment SQLite invalidated by clearing the first
+                    # magic byte: its records are not part of the journal.
+                    position += sector_size if sector_size in _SECTOR_SIZES else 512
+                    continue
+                if (
+                    sector_size not in _SECTOR_SIZES
+                    or page_size != stride - 8
+                    or not 0 < original_pages <= db_pages + 1024
+                ):
+                    return False
+                # The rest of the header sector is zero padding SQLite wrote.
+                header_sector = data[position + 28:position + sector_size]
+                if header_sector.count(0) != len(header_sector):
+                    return False
+                # A finalized segment declares its record count (0xffffffff is
+                # the sentinel for "records to end of file"): they must fit.
+                if declared != 0xFFFFFFFF and declared and len(data) - position < sector_size + declared * stride:
+                    return False
+                position += sector_size
+                continue
         if position + 4 > len(data):
             # Fewer than four bytes left: a truncated tail.
-            return records > 0
+            return records > 0 and complete
         page_number = int.from_bytes(data[position:position + 4], "big")
         if page_number == 0:
             # Zero padding before a segment header (SQLite aligns the next
@@ -275,13 +310,15 @@ def _records_plausible(data: bytes, start: int, stride: int, db_pages: int) -> b
             if data[position:end].count(0) != end - position:
                 return False
             if boundary >= len(data):
-                # Trailing padding: the records seen are all there is.
-                return records > 0
+                # Trailing padding, but only a real EOF proves there is no
+                # more content after it.
+                return records > 0 and complete
             position = boundary
             continue
         if position + stride > len(data):
-            # The last record is cut short by journal_size_limit.
-            return records > 0 and 1 <= page_number <= db_pages + 1024
+            # The last record may be cut short by journal_size_limit, which
+            # can only be known at a real EOF.
+            return records > 0 and complete and 1 <= page_number <= db_pages + 1024
         # A record's page number never exceeds the database it belongs to
         # (with slack for pages freed since).
         if not 1 <= page_number <= db_pages + 1024:
@@ -418,7 +455,7 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
     # but a WAL setup that failed part-way can leave a smaller or partial file
     # behind, and a stale one must not make the cache permanently unreachable:
     # a reader recreates it. Only its header must be structurally possible.
-    return _shm_header_ok(head)
+    return _shm_header_ok(Path(sidecar), head, size)
 
 
 def _page_size_of(header: bytes) -> int:
