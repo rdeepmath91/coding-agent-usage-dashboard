@@ -89,6 +89,8 @@ _ROLLBACK_JOURNAL_MAGIC = b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7"
 _SECTOR_SIZES = (32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536)
 _CHILD_FUTURE_EXIT = 3
 _CHILD_RECOVERY_EXIT = 4
+# A child that could not decide (an I/O error, a lock): never memoized as foreign.
+_CHILD_INDETERMINATE_EXIT = 5
 # A hot-journal check copies the database; refuse anything implausibly large.
 _RECOVERY_COPY_LIMIT_BYTES = 256 * 1024 * 1024
 # SQLite integers are signed 64-bit: an aggregate beyond this overflows.
@@ -407,7 +409,10 @@ def _classify_copy(source: str, scratch: str) -> int:
         except OSError:
             journal_head = b""
         zero_header = len(journal_head) > 0 and journal_head == b"\x00" * len(journal_head)
-        if zero_header and _readonly_is_owned(source):
+        # Also when only part of the header was cleared: PERSIST mode zeroes it
+        # field by field, and an interrupted transaction can leave a mix.
+        partial_zero = len(journal_head) >= 12 and journal_head[:12] == b"\x00" * 12
+        if (zero_header or partial_zero) and _readonly_is_owned(source):
             return immutable
     if immutable == 1 and not pending_journal:
         return immutable
@@ -434,7 +439,8 @@ def _preflight_child_main(source: str) -> int:
         Path(scratch, _scratch_marker()).touch()
         result = _classify_copy(source, scratch)
     except (OSError, sqlite3.Error, ValueError):
-        return 1
+        # Indeterminate, not foreign: the parent must not remember this.
+        return _CHILD_INDETERMINATE_EXIT
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     if result == 1:
@@ -927,14 +933,25 @@ class CodexRolloutCache:
                 try:
                     guard = sqlite3.connect(f"file:{quote(str(self.path))}?mode=ro", uri=True, timeout=0.1)
                     guard.execute("SELECT COUNT(*) FROM sqlite_schema").fetchone()
-                except (sqlite3.Error, ValueError):
+                except (sqlite3.Error, ValueError) as error:
                     if guard is not None:
                         guard.close()
-                    # Without the guard reader the read-write close would
-                    # checkpoint a refused database's WAL into it (and delete
-                    # the WAL), so the open is refused instead of continued.
-                    self.path = None
-                    return
+                    guard = None
+                    code = getattr(error, "sqlite_errorcode", None)
+                    name = str(getattr(error, "sqlite_errorname", "") or "")
+                    needs_recovery = code in (_SQLITE_READONLY_ROLLBACK, _SQLITE_BUSY_RECOVERY) or "ROLLBACK" in name or "RECOVERY" in name
+                    if needs_recovery and signature_at_preflight == _signature(self.path):
+                        # A hot journal of our own was already verified by the
+                        # private copy: SQLite can only roll it back with a
+                        # read-write open, so proceed (the journal check below
+                        # still requires the verified identity).
+                        pass
+                    else:
+                        # Without the guard reader the read-write close would
+                        # checkpoint a refused database's WAL into it (and delete
+                        # the WAL), so the open is refused instead of continued.
+                        self.path = None
+                        return
             try:
                 connection = sqlite3.connect(self.path, timeout=0.1)
             except sqlite3.Error:
@@ -1246,6 +1263,15 @@ class CodexRolloutCache:
                 connection.execute(
                     f"ALTER TABLE {_TABLE} ADD COLUMN events_bytes INTEGER NOT NULL DEFAULT 0"
                 )
+                # Existing rows get their real size before this commits: an
+                # interrupted migration must never leave a committed v2
+                # aggregate that overflows.
+                connection.execute(
+                    f"UPDATE {_TABLE} SET events_bytes = length(events_json) WHERE events_bytes = 0 AND length(events_json) > 0"
+                )
+                if _size_metadata_valid(connection) is not True:
+                    connection.rollback()
+                    return False
                 connection.commit()
                 kind = "current"
             if kind == "current":
