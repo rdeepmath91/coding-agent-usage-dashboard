@@ -3034,7 +3034,10 @@ class DashboardApiTests(unittest.TestCase):
             cache.get_or_parse(rollout_path, lambda _p: events)
         conn = sqlite3.connect(cache_path)
         try:
-            oversized = json.dumps([{"timestamp_ms": 4, "total": {"raw_input_tokens": 1, "output_tokens": None, "cache_read_tokens": None}, "delta": None, "response_id": "界" * 22_400_000, "kind": "fixture"}])
+            # Raw UTF-8 (ensure_ascii=False): 22.4M characters but 67.2M encoded
+            # bytes, so only a byte-based cap rejects it.
+            oversized = json.dumps([{"timestamp_ms": 4, "total": {"raw_input_tokens": 1, "output_tokens": None, "cache_read_tokens": None}, "delta": None, "response_id": "界" * 22_400_000, "kind": "fixture"}], ensure_ascii=False)
+            self.assertLessEqual(len(oversized), dashboard_codex_rollout_cache.MAX_EVENT_CACHE_BYTES)
             self.assertGreater(len(oversized.encode("utf-8")), dashboard_codex_rollout_cache.MAX_EVENT_CACHE_BYTES)
             conn.execute(f"UPDATE {dashboard_codex_rollout_cache._TABLE} SET events_json = ?", (oversized,))
             conn.commit()
@@ -3063,6 +3066,85 @@ class DashboardApiTests(unittest.TestCase):
             self.assertIsNone(cache._connection)
             cache.close()
             self.assertEqual(oct(cache_path.stat().st_mode & 0o777), oct(0o640))
+
+    def test_codex_rollout_cache_refuses_unowned_sidecars_without_main(self):
+        for suffix in ("-wal", "-shm", "-journal"):
+            directory = Path(self.tmpdir.name) / f"unowned{suffix.replace('-', '_')}"
+            directory.mkdir()
+            cache_path = directory / "cache.sqlite3"
+            sidecar = Path(str(cache_path) + suffix)
+            conn = sqlite3.connect(sidecar)
+            try:
+                conn.execute("CREATE TABLE unrelated (id INTEGER)")
+                conn.execute("INSERT INTO unrelated VALUES (1)")
+                conn.commit()
+            finally:
+                conn.close()
+            before = sidecar.read_bytes()
+            cache = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
+            try:
+                self.assertIsNone(cache._connection, suffix)
+            finally:
+                cache.close()
+            self.assertEqual(sidecar.read_bytes(), before, suffix)
+            self.assertFalse(cache_path.exists(), suffix)
+
+    def test_codex_rollout_cache_refuses_when_reservation_is_uncertain(self):
+        cache_path = Path(self.tmpdir.name) / "uncertain.sqlite3"
+        with mock.patch.object(
+            dashboard_codex_rollout_cache.os, "stat", side_effect=OSError(5, "EIO")
+        ):
+            cache = dashboard_codex_rollout_cache.CodexRolloutCache(
+                cache_path, reserved_paths=[str(Path(self.tmpdir.name) / "some-rollout")]
+            )
+            try:
+                self.assertIsNone(cache._connection)
+            finally:
+                cache.close()
+        self.assertFalse(cache_path.exists())
+
+    def test_codex_rollout_cache_keeps_permissions_for_future_version_in_wal(self):
+        cache_path = Path(self.tmpdir.name) / "future-wal.sqlite3"
+        with dashboard_codex_rollout_cache.CodexRolloutCache(cache_path):
+            pass
+        script = (
+            "import os, sys\n"
+            "import sqlite3\n"
+            "conn = sqlite3.connect(sys.argv[1])\n"
+            "conn.execute('PRAGMA wal_autocheckpoint = 0')\n"
+            "conn.execute('PRAGMA user_version = 99')\n"
+            "conn.commit()\n"
+            "os._exit(0)\n"
+        )
+        subprocess.run([sys.executable, "-c", script, str(cache_path)], check=True)
+        for candidate in (cache_path, Path(str(cache_path) + "-wal"), Path(str(cache_path) + "-shm")):
+            if candidate.exists():
+                os.chmod(candidate, 0o640)
+        before = {p.name: oct(p.stat().st_mode & 0o777) for p in cache_path.parent.glob("future-wal.sqlite3*")}
+        cache = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
+        try:
+            self.assertIsNone(cache._connection)
+        finally:
+            cache.close()
+        after = {p.name: oct(p.stat().st_mode & 0o777) for p in cache_path.parent.glob("future-wal.sqlite3*")}
+        # Closing removes the WAL/SHM; every file that remains must keep its mode.
+        self.assertEqual(after, {name: mode for name, mode in before.items() if name in after})
+
+    def test_codex_rollout_cache_sweep_rejects_symlinked_marker(self):
+        scratch_root = Path(self.tmpdir.name) / "tmp-symlink"
+        scratch_root.mkdir()
+        target = Path(self.tmpdir.name) / "unrelated-marker-target"
+        target.write_text("", encoding="utf-8")
+        symlinked = scratch_root / f"{dashboard_codex_rollout_cache._PREFLIGHT_PREFIX}symlinked"
+        symlinked.mkdir()
+        (symlinked / "data").write_text("keep", encoding="utf-8")
+        (symlinked / dashboard_codex_rollout_cache._scratch_marker()).symlink_to(target)
+        old = time.time() - 4000
+        os.utime(symlinked, (old, old))
+        with mock.patch.object(dashboard_codex_rollout_cache.tempfile, "gettempdir", return_value=str(scratch_root)):
+            dashboard_codex_rollout_cache._sweep_stale_preflight_dirs()
+        self.assertTrue((symlinked / "data").exists())
+        self.assertTrue(target.exists())
 
     def test_codex_rollout_cache_failure_falls_back_to_parser(self):
         cache_path = Path(self.tmpdir.name) / "cache-path-is-a-directory"

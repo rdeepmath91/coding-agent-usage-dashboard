@@ -544,21 +544,32 @@ def codex_records(
                 raise
         # Every rollout the dashboard could read, not just the range-selected rows:
         # a cache-path override must never overwrite any of them. Read before the
-        # connection closes.
-        all_rollout_paths = _all_rollout_paths()
+        # connection closes. A failure here only disables caching: one malformed
+        # path must not degrade the selected rows.
+        try:
+            all_rollout_paths = _all_rollout_paths()
+        except (sqlite3.Error, UnicodeDecodeError, ValueError):
+            all_rollout_paths = []
+            reserve_all = False
+        else:
+            reserve_all = True
     finally:
         conn.close()
 
     records: list[dict] = []
     # The state database and its SQLite sidecars are sources too: a cache sidecar
-    # aliasing them would corrupt the database the dashboard reads.
+    # aliasing them would corrupt the database the dashboard reads. SQLite
+    # resolves the main filename before appending sidecar suffixes, so reserve the
+    # real filename, not the symlink the user configured.
+    state_path = os.path.realpath(config.CODEX_STATE_PATH)
     reserved = (
         all_rollout_paths
         + [row["rollout_path"] for row in rows if row["rollout_path"]]
-        + [config.CODEX_STATE_PATH]
-        + [f"{config.CODEX_STATE_PATH}{suffix}" for suffix in ("-wal", "-shm", "-journal")]
+        + [state_path]
+        + [f"{state_path}{suffix}" for suffix in ("-wal", "-shm", "-journal")]
     )
-    with CodexRolloutCache(config.CODEX_ROLLOUT_CACHE_PATH, reserved_paths=reserved) as rollout_cache:
+    cache_path = config.CODEX_ROLLOUT_CACHE_PATH if reserve_all else None
+    with CodexRolloutCache(cache_path, reserved_paths=reserved) as rollout_cache:
         for row in rows:
             events = _iter_codex_usage_events(row["rollout_path"], cache=rollout_cache)
             deltas = _collect_deltas(

@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat as stat_module
 import subprocess
 import sys
 import tempfile
@@ -91,14 +92,13 @@ _CHILD_BOOTSTRAP = (
 _timezone_cache: dict[tuple, str] = {}
 
 
-def _copy_bounded(source: str, destination: str) -> int:
-    """Copy at most the schema-bearing pages; return the copied byte count.
+def _copy_bounded(source: str, destination: str, limit: int = _PROBE_BYTES) -> int:
+    """Copy at most limit bytes; return the copied byte count.
 
     The schema (sqlite_master) lives near the start of the database, so a bounded
     prefix is enough to classify ownership without copying gigabytes on every
     open.
     """
-    limit = _PROBE_BYTES
     copied = 0
     with open(source, "rb") as reader, open(destination, "wb") as writer:
         remaining = limit
@@ -140,17 +140,32 @@ def _mark_truncated_copy(destination: str, copied: int, original_size: int) -> N
 
 
 def _classify_copy(source: str, scratch: str) -> bool:
-    """Copy a bounded view of source (+WAL) into scratch and classify it."""
+    """Copy source (+WAL) into scratch and classify it.
+
+    The first attempt copies a bounded prefix (the schema normally lives near
+    the start). Only if that fails is the whole file copied: a large database
+    with schema pages beyond the prefix must not be permanently rejected, and
+    the full copy is the same cost a real open would pay anyway.
+    """
+    if _classify_copy_bounded(source, scratch, _PROBE_BYTES):
+        return True
+    return _classify_copy_bounded(source, scratch, None)
+
+
+def _classify_copy_bounded(source: str, scratch: str, limit: int | None) -> bool:
     main_copy = os.path.join(scratch, "probe.sqlite3")
     original_size = os.path.getsize(source)
-    copied = _copy_bounded(source, main_copy)
+    copied = _copy_bounded(source, main_copy, limit if limit is not None else original_size + 1)
     _mark_truncated_copy(main_copy, copied, original_size)
     for suffix in ("-wal", "-shm"):
         sidecar = source + suffix
-        # The WAL can be large too; only the frames near the start matter for
-        # schema, and SQLite ignores an incomplete trailing frame.
-        if os.path.isfile(sidecar) and not os.path.islink(sidecar):
-            _copy_bounded(sidecar, main_copy + suffix)
+        if not (os.path.isfile(sidecar) and not os.path.islink(sidecar)):
+            continue
+        sidecar_limit = limit if limit is not None else os.path.getsize(sidecar) + 1
+        if os.path.getsize(sidecar) > sidecar_limit:
+            # Incomplete WAL: ownership cannot be proven from a prefix.
+            return False
+        _copy_bounded(sidecar, main_copy + suffix, sidecar_limit)
     connection = sqlite3.connect(main_copy, timeout=0.1)
     try:
         connection.execute("PRAGMA busy_timeout=100")
@@ -184,7 +199,9 @@ def _remove_owned_scratch(candidate: str) -> None:
     try:
         if not os.path.isdir(candidate) or os.path.islink(candidate):
             return
-        if not os.path.isfile(os.path.join(candidate, _scratch_marker())):
+        marker = os.path.join(candidate, _scratch_marker())
+        # lstat: a symlinked marker proves nothing about who owns the directory.
+        if os.path.islink(marker) or not stat_module.S_ISREG(os.lstat(marker).st_mode):
             return
         shutil.rmtree(candidate, ignore_errors=True)
     except OSError:
@@ -428,10 +445,15 @@ def _classify_schema(connection: sqlite3.Connection) -> str | None:
     return None
 
 
-def _reserve(reserved: Iterable[str]) -> tuple[set[str], set[tuple[int, int]]]:
-    """Precompute reserved real paths and (device, inode) pairs once per open."""
+def _reserve(reserved: Iterable[str]) -> tuple[set[str], set[tuple[int, int]], bool]:
+    """Precompute reserved real paths and (device, inode) pairs once per open.
+
+    The third value is True when some source could not be identified (other than
+    by not existing): its aliases are then unknown and caching must be refused.
+    """
     real_paths: set[str] = set()
     identities: set[tuple[int, int]] = set()
+    uncertain = False
     for item in reserved:
         if not item:
             continue
@@ -441,23 +463,31 @@ def _reserve(reserved: Iterable[str]) -> tuple[set[str], set[tuple[int, int]]]:
             # Embedded NUL: not a filesystem path, so it cannot be aliased.
             continue
         except OSError:
+            uncertain = True
             continue
         try:
             stat = os.stat(item)
+        except (FileNotFoundError, NotADirectoryError):
+            # A source that no longer exists cannot be aliased either.
+            continue
         except (OSError, ValueError):
+            uncertain = True
             continue
         identities.add((stat.st_dev, stat.st_ino))
-    return real_paths, identities
+    return real_paths, identities, uncertain
 
 
-def _aliases(candidate: Path, reservation: tuple[set[str], set[tuple[int, int]]]) -> bool:
+def _aliases(candidate: Path, reservation: tuple[set[str], set[tuple[int, int]], bool]) -> bool:
     """True if candidate names the same file as any reserved source path.
 
     realpath covers lexical aliases and symlinks; (device, inode) covers
     hardlinks. Uncertain cases return True so the cache is skipped rather than
     risk overwriting a source file.
     """
-    real_paths, identities = reservation
+    real_paths, identities, uncertain = reservation
+    if uncertain:
+        # Some source's identity is unknown: never write where it might be.
+        return True
     try:
         if os.path.realpath(candidate) in real_paths:
             return True
@@ -515,13 +545,18 @@ class CodexRolloutCache:
                     self.path = None
                     return
             exists = self.path.exists()
+            if not exists:
+                # Pre-existing sidecars next to a missing main file belong to
+                # something else: opening SQLite here would overwrite or delete
+                # them (a -wal is recovered into the new database, -journal and
+                # -shm are removed).
+                for suffix in ("-wal", "-shm", "-journal"):
+                    if os.path.lexists(str(self.path) + suffix):
+                        self.path = None
+                        return
             if exists and not self._preflight():
                 # Never touch a file that is not this cache's database: no chmod,
                 # no journal change, no checkpoint of someone else's WAL.
-                self.path = None
-                return
-            if exists and not self._version_supported():
-                # A future schema is someone else's file: refuse before any chmod.
                 self.path = None
                 return
             self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -529,8 +564,13 @@ class CodexRolloutCache:
             self._connection = connection
             connection.execute("PRAGMA busy_timeout=100")
             # Classify the live handle before chmod or any write: preflight saw a
-            # copy, and another process may have changed the file since.
+            # copy, and another process may have changed the file since. The live
+            # view includes WAL content that an immutable read would miss.
             if _classify_schema(connection) is None:
+                self._disable()
+                return
+            if int(connection.execute("PRAGMA user_version").fetchone()[0]) > CACHE_SCHEMA_VERSION:
+                # A future schema is someone else's file: refuse before any chmod.
                 self._disable()
                 return
             if not self._secure_files():
@@ -567,21 +607,6 @@ class CodexRolloutCache:
             self._prune_if_needed()
         except (OSError, sqlite3.Error, ValueError):
             self._disable()
-
-    def _version_supported(self) -> bool:
-        """Read user_version without changing anything (immutable, no locks)."""
-        if self.path is None:
-            return False
-        try:
-            uri = f"file:{quote(str(self.path))}?mode=ro&immutable=1"
-            connection = sqlite3.connect(uri, uri=True, timeout=0.1)
-            try:
-                version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-            finally:
-                connection.close()
-        except (sqlite3.Error, ValueError):
-            return False
-        return version <= CACHE_SCHEMA_VERSION
 
     def _has_pending_wal(self) -> bool:
         if self.path is None:
