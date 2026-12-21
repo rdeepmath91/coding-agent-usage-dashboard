@@ -129,8 +129,14 @@ def _wal_checksum(data: bytes, magic: int) -> tuple[int, int]:
 _ZERO_SCAN_LIMIT_BYTES = 4 * 1024 * 1024
 
 
-def _current_modes(database: Path) -> tuple[tuple[str, int], ...]:
-    """The current permission modes of a cache and its sidecars."""
+def _current_modes(database: Path) -> tuple[tuple[str, int, tuple[int, int]], ...]:
+    """The current mode and identity of a cache and its sidecars.
+
+    The identity (device, inode) is kept so a later restore only touches a
+    file that is still the one whose mode was recorded: after another cache
+    instance has committed and chmodded it, the stale mode must not be put
+    back over its work.
+    """
     modes = []
     for suffix in ("", "-wal", "-shm", "-journal"):
         try:
@@ -140,7 +146,7 @@ def _current_modes(database: Path) -> tuple[tuple[str, int], ...]:
         except OSError:
             continue
         if stat_module.S_ISREG(info.st_mode):
-            modes.append((suffix, stat_module.S_IMODE(info.st_mode)))
+            modes.append((suffix, stat_module.S_IMODE(info.st_mode), (info.st_dev, info.st_ino)))
     return tuple(modes)
 
 
@@ -1168,7 +1174,7 @@ class CodexRolloutCache:
         self._open_guard: sqlite3.Connection | None = None
         # Set once initialization starts tightening permissions, so a later
         # refusal can put them back instead of leaving the cache half-secured.
-        self._modes_before: tuple[tuple[str, int], ...] | None = None
+        self._modes_before: tuple[tuple[str, int, tuple[int, int]], ...] | None = None
         self.path: Path | None = None
         if not path:
             return
@@ -1390,6 +1396,9 @@ class CodexRolloutCache:
                 raise
             self._connection = connection
             self._open_guard = guard
+            # Bound before any refusal path can reference it: an early error
+            # must fall back to uncached parsing, not disable the source.
+            mode_before = None
             connection.execute("PRAGMA busy_timeout=100")
             # Classify the live handle before chmod or any write: preflight saw a
             # copy, and another process may have changed the file since. The live
@@ -1451,14 +1460,17 @@ class CodexRolloutCache:
             # while this connection is still writing. It is released once the
             # cache is fully initialized (or refused).
             if version < CACHE_SCHEMA_VERSION and not self._initialize_schema(connection):
+                self._unwind(None, self._modes_before)
                 self._disable()
                 return
             if _classify_schema(connection) != "current":
+                self._unwind(None, self._modes_before)
                 self._disable()
                 return
             # Everything is verified: only now change permissions again (the
             # migration may have created a WAL).
             if not self._secure_files():
+                self._unwind(None, self._modes_before)
                 self._disable()
                 return
             # Connection-local: a reopened cache reverts to FULL without this.
@@ -1489,16 +1501,11 @@ class CodexRolloutCache:
                 self._data_version_seen = int(connection.execute("PRAGMA data_version").fetchone()[0])
                 counts = self._counts_strict()
             except sqlite3.Error:
-                if mode_before != "wal":
-                    # Only undo a switch this initialization made: an
-                    # already-WAL database keeps its mode on a read failure.
-                    try:
-                        connection.execute("PRAGMA journal_mode = DELETE")
-                    except sqlite3.Error:
-                        pass
+                self._unwind(mode_before, self._modes_before)
                 self._disable()
                 return
             if counts is None:
+                self._unwind(mode_before, self._modes_before)
                 self._disable()
                 return
             self._entry_count, self._event_bytes = counts
@@ -1899,10 +1906,12 @@ class CodexRolloutCache:
     def _unwind(self, mode_before, modes_before) -> None:
         """Undo what this initialization changed after ownership was settled.
 
-        A refusal must not leave the cache tightened or switched to WAL: the
-        original permission modes are restored (best effort: a failure is
-        swallowed here, but never silently changes a file to a mode it did not
-        have) and a WAL switch made by this attempt is undone where safe.
+        A refusal must not leave the cache tightened or switched to WAL, but
+        it must also not undo anyone else's work: a file is restored only if
+        it is still the same file (device and inode) whose mode was recorded,
+        and its mode is only put back when it is still the tightened 0600 this
+        attempt set. Best effort: a failure is swallowed, never applied as a
+        mode the file did not have.
         """
         connection = self._connection
         if connection is not None and mode_before is not None and mode_before != "wal":
@@ -1912,9 +1921,20 @@ class CodexRolloutCache:
                 pass
         if not modes_before or self.path is None:
             return
-        for suffix, mode in modes_before:
+        for suffix, mode, identity in modes_before:
+            path = str(self.path) + suffix
             try:
-                os.chmod(str(self.path) + suffix, mode, follow_symlinks=False)
+                info = os.lstat(path)
+            except OSError:
+                continue
+            if (info.st_dev, info.st_ino) != identity:
+                # Replaced by another instance: its state is not ours to undo.
+                continue
+            if stat_module.S_IMODE(info.st_mode) != 0o600:
+                # Something else has changed the mode since: leave it.
+                continue
+            try:
+                os.chmod(path, mode, follow_symlinks=False)
             except OSError:
                 pass
 
