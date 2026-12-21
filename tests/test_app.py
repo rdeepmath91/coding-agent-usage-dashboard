@@ -3092,10 +3092,11 @@ class DashboardApiTests(unittest.TestCase):
             self.assertEqual(sidecar.read_bytes(), before, suffix)
             self.assertFalse(cache_path.exists(), suffix)
 
-    def test_codex_rollout_cache_accepts_cleared_persist_journal_with_records(self):
-        # A cleared PERSIST header is SQLite's "not hot" marker, but the file
-        # is still deleted on a WAL switch: a genuine retained-record journal
-        # must be accepted, while unrelated content behind the header is not.
+    def test_codex_rollout_cache_preserves_unprovable_cleared_journal(self):
+        # A cleared PERSIST header means SQLite will never replay the file, but
+        # a WAL switch would delete it: retained records behind the header
+        # cannot be proven to be ours, so the file is preserved and caching is
+        # skipped instead.
         cache_path = Path(self.tmpdir.name) / "cleared.sqlite3"
         cache = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
         try:
@@ -3112,12 +3113,21 @@ class DashboardApiTests(unittest.TestCase):
         journal = Path(str(cache_path) + "-journal")
         self.assertTrue(journal.exists())
         self.assertTrue(journal.read_bytes().startswith(bytes(512)))
+        retained = journal.read_bytes()
         reopened = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
         try:
-            self.assertIsNotNone(reopened._connection)
+            self.assertIsNone(reopened._connection)
         finally:
             reopened.close()
-        # Unrelated text behind a zero prefix is not this journal's leftover.
+        self.assertEqual(journal.read_bytes(), retained)
+        # Zero padding behind the header is still accepted as this cache's own.
+        journal.write_bytes(bytes(2048))
+        accepted = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
+        try:
+            self.assertIsNotNone(accepted._connection)
+        finally:
+            accepted.close()
+        # Unrelated text behind a zero prefix is refused and left untouched.
         journal.write_bytes(bytes(200) + b"unrelated document")
         refused = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
         try:

@@ -129,63 +129,19 @@ def _wal_checksum(data: bytes, magic: int) -> tuple[int, int]:
 _ZERO_SCAN_LIMIT_BYTES = 4 * 1024 * 1024
 
 
-def _structured_records_ok(sidecar: Path, database: Path) -> bool:
-    """Whether a cleared journal's tail is a real sequence of page records.
-
-    Every record is a 4-byte page number (plausible for this database, and a
-    page-1 record carries the SQLite header) followed by one page, for some
-    valid page size: the journal may predate a page-size change. A final record
-    may be cut short by journal_size_limit, so it is checked as far as it goes.
-    A tail that is not structured this way is refused, and an I/O failure
-    propagates rather than becoming a verdict.
-    """
-    try:
-        db_size = os.lstat(database).st_size
-        with open(database, "rb") as handle:
-            db_page_size = _page_size_of(handle.read(100)) or 4096
-        db_pages = max(1, db_size // db_page_size)
-        with open(sidecar, "rb") as handle:
-            size = os.fstat(handle.fileno()).st_size
-            prefix = handle.read(min(size, 65536))
-        # The records follow the zeroed header: find where the first record
-        # can start (a sector boundary, since a page number may have leading
-        # zero bytes) and require everything before it to be zero padding.
-        first_nonzero = 0
-        while first_nonzero < len(prefix) and prefix[first_nonzero] == 0:
-            first_nonzero += 1
-        start = first_nonzero - first_nonzero % 512
-        if prefix[:start].count(0) != start:
-            return False
-        for page_size in sorted({db_page_size, *_SECTOR_SIZES}):
-            if not 512 <= page_size <= 65536:
-                continue
-            if _records_ok(sidecar, size, start, page_size + 8, db_pages):
-                return True
-        return False
-    except FileNotFoundError:
-        return False
-
-
-def _records_ok(sidecar: Path, size: int, start: int, stride: int, db_pages: int) -> bool:
-    """Whether everything from start parses as one run of page records."""
-    position = start
-    count = 0
-    with open(sidecar, "rb") as handle:
-        while position < size:
-            handle.seek(position)
-            number = handle.read(4)
-            if len(number) < 4:
-                return count > 0
-            page_number = int.from_bytes(number, "big")
-            if not 1 <= page_number <= db_pages + 1024:
-                return False
-            if page_number == 1:
-                available = handle.read(16)
-                if available and available != b"SQLite format 3\x00"[: len(available)]:
-                    return False
-            count += 1
-            position += stride
-    return count > 0
+def _current_modes(database: Path) -> tuple[tuple[str, int], ...]:
+    """The current permission modes of a cache and its sidecars."""
+    modes = []
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        try:
+            info = os.lstat(str(database) + suffix)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            continue
+        if stat_module.S_ISREG(info.st_mode):
+            modes.append((suffix, stat_module.S_IMODE(info.st_mode)))
+    return tuple(modes)
 
 
 def _zero_padding(sidecar: Path, offset: int) -> bool:
@@ -342,11 +298,12 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
         if cleared:
             # A clean PERSIST leftover: its whole header is zero, and
             # journal_size_limit can truncate it below a full header. SQLite
-            # treats a zeroed magic as "not hot" and never replays the file,
-            # but a WAL switch still deletes it, so unrelated content behind
-            # the header must not be accepted: the tail is zero padding or
-            # structured records.
-            return _zero_padding(Path(sidecar), len(head)) or _structured_records_ok(Path(sidecar), database)
+            # never replays it (a zeroed magic means "not hot"), but a WAL
+            # switch would still delete it, so it is only accepted as ours
+            # when the tail is zero padding. Anything else behind the header
+            # cannot be proven to be this database's journal, and an
+            # unprovable file is preserved rather than deleted.
+            return _zero_padding(Path(sidecar), len(head))
         if len(head) < 28:
             return False
         original_pages = int.from_bytes(head[16:20], "big")
@@ -1209,6 +1166,9 @@ class CodexRolloutCache:
         self._event_bytes = 0
         self._data_version_seen: int | None = None
         self._open_guard: sqlite3.Connection | None = None
+        # Set once initialization starts tightening permissions, so a later
+        # refusal can put them back instead of leaving the cache half-secured.
+        self._modes_before: tuple[tuple[str, int], ...] | None = None
         self.path: Path | None = None
         if not path:
             return
@@ -1479,7 +1439,11 @@ class CodexRolloutCache:
             # first: a later refusal must not leave them committed into a
             # world-readable WAL. This only tightens permissions (no schema
             # change), and the privacy pass runs again after every check.
+            # The modes are remembered so a later refusal can put them back.
+            if self._modes_before is None:
+                self._modes_before = _current_modes(self.path)
             if not self._secure_files():
+                self._unwind(None, self._modes_before)
                 self._disable()
                 return
             # The guard stays held through the migration: it is what keeps a
@@ -1511,6 +1475,7 @@ class CodexRolloutCache:
                         connection.execute("PRAGMA journal_mode = DELETE")
                     except sqlite3.Error:
                         pass
+                    self._unwind(mode_before, self._modes_before)
                     self._disable()
                     return
             self._release_guard()
@@ -1542,10 +1507,12 @@ class CodexRolloutCache:
             # A partial failure here only leaves some files at their previous
             # mode; nothing is written to the database.
             if not self._secure_files():
+                self._unwind(mode_before, self._modes_before)
                 self._disable()
                 return
             self._prune_if_needed()
         except (OSError, sqlite3.Error, ValueError):
+            self._unwind(mode_before, self._modes_before)
             self._disable()
 
     def _has_pending_wal(self) -> bool:
@@ -1927,6 +1894,28 @@ class CodexRolloutCache:
             try:
                 guard.close()
             except sqlite3.Error:
+                pass
+
+    def _unwind(self, mode_before, modes_before) -> None:
+        """Undo what this initialization changed after ownership was settled.
+
+        A refusal must not leave the cache tightened or switched to WAL: the
+        original permission modes are restored (best effort: a failure is
+        swallowed here, but never silently changes a file to a mode it did not
+        have) and a WAL switch made by this attempt is undone where safe.
+        """
+        connection = self._connection
+        if connection is not None and mode_before is not None and mode_before != "wal":
+            try:
+                connection.execute("PRAGMA journal_mode = DELETE")
+            except sqlite3.Error:
+                pass
+        if not modes_before or self.path is None:
+            return
+        for suffix, mode in modes_before:
+            try:
+                os.chmod(str(self.path) + suffix, mode, follow_symlinks=False)
+            except OSError:
                 pass
 
     def _disable(self) -> None:
