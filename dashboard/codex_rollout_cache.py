@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-CACHE_SCHEMA_VERSION = 1
+CACHE_SCHEMA_VERSION = 2
 MAX_CACHE_ENTRIES = 8192
 # Sized for real local corpora: a single 2.5 GB rollout can produce >4 MB of
 # parsed events, and dropping those entries re-parses GBs on every request.
@@ -27,6 +27,8 @@ COMMIT_EVERY_SECONDS = 0.25
 CACHE_ENTRY_TTL_SECONDS = 24 * 60 * 60
 # Leave timezone-conversion headroom for downstream local datetime formatting.
 MAX_TIMESTAMP_MS = 253_370_764_799_999
+# Token counts feed pricing arithmetic; absurd values overflow it downstream.
+MAX_TOKEN_VALUE = 10**12
 _TABLE = "rollout_usage"
 _EVENT_FIELDS = frozenset({"timestamp_ms", "total", "delta", "response_id", "kind"})
 _TOKEN_FIELDS = frozenset({"raw_input_tokens", "output_tokens", "cache_read_tokens"})
@@ -37,9 +39,9 @@ def _is_usage_fields(value: object) -> bool:
         return True
     if not isinstance(value, dict) or set(value) != _TOKEN_FIELDS:
         return False
-    values = value.values()
-    return any(item is not None for item in values) and all(
-        item is None or type(item) is int for item in value.values()
+    return any(item is not None for item in value.values()) and all(
+        item is None or (type(item) is int and 0 <= item <= MAX_TOKEN_VALUE)
+        for item in value.values()
     )
 
 
@@ -106,31 +108,55 @@ class CodexRolloutCache:
                 self._disable()
                 return
             if version < CACHE_SCHEMA_VERSION:
-                connection.execute(f"DROP TABLE IF EXISTS {_TABLE}")
-            connection.execute(
-                f"""
-                CREATE TABLE IF NOT EXISTS {_TABLE} (
-                    path TEXT PRIMARY KEY,
-                    device INTEGER NOT NULL,
-                    inode INTEGER NOT NULL,
-                    size INTEGER NOT NULL,
-                    mtime_ns INTEGER NOT NULL,
-                    ctime_ns INTEGER NOT NULL,
-                    events_json TEXT NOT NULL,
-                    parsed_at_ns INTEGER NOT NULL
-                )
-                """
-            )
-            connection.execute(f"CREATE INDEX IF NOT EXISTS {_TABLE}_parsed_at ON {_TABLE}(parsed_at_ns)")
-            connection.execute(f"PRAGMA user_version = {CACHE_SCHEMA_VERSION}")
-            connection.commit()
+                self._initialize_schema(connection, version)
             os.chmod(self.path, 0o600)
             self._entry_count, self._event_bytes = connection.execute(
-                f"SELECT COUNT(*), COALESCE(SUM(length(events_json)), 0) FROM {_TABLE}"
+                f"SELECT COUNT(*), COALESCE(SUM(events_bytes), 0) FROM {_TABLE}"
             ).fetchone()
             self._prune_if_needed()
         except (OSError, sqlite3.Error):
             self._disable()
+
+    @staticmethod
+    def _initialize_schema(connection: sqlite3.Connection, version: int) -> None:
+        """Create or migrate the cache schema.
+
+        Only runs when the on-disk version is old, so a warm open stays read-only
+        and a concurrent writer cannot block it behind a schema write lock.
+        """
+        migrated = False
+        if version == 1:
+            try:
+                connection.execute(
+                    f"ALTER TABLE {_TABLE} ADD COLUMN events_bytes INTEGER NOT NULL DEFAULT 0"
+                )
+                connection.execute(f"UPDATE {_TABLE} SET events_bytes = length(events_json)")
+                migrated = True
+            except sqlite3.Error:
+                migrated = False
+        if not migrated:
+            connection.execute(f"DROP TABLE IF EXISTS {_TABLE}")
+        connection.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS {_TABLE} (
+                path TEXT PRIMARY KEY,
+                device INTEGER NOT NULL,
+                inode INTEGER NOT NULL,
+                size INTEGER NOT NULL,
+                mtime_ns INTEGER NOT NULL,
+                ctime_ns INTEGER NOT NULL,
+                events_json TEXT NOT NULL,
+                events_bytes INTEGER NOT NULL,
+                parsed_at_ns INTEGER NOT NULL
+            )
+            """
+        )
+        connection.execute(f"CREATE INDEX IF NOT EXISTS {_TABLE}_parsed_at ON {_TABLE}(parsed_at_ns)")
+        # Covering index: recounting COUNT(*) and SUM(events_bytes) reads only the
+        # index, so forced pre-parse recounts stay sub-millisecond on large caches.
+        connection.execute(f"CREATE INDEX IF NOT EXISTS {_TABLE}_events_bytes ON {_TABLE}(events_bytes)")
+        connection.execute(f"PRAGMA user_version = {CACHE_SCHEMA_VERSION}")
+        connection.commit()
 
     def __enter__(self) -> CodexRolloutCache:
         return self
@@ -153,7 +179,7 @@ class CodexRolloutCache:
             return
         try:
             row = connection.execute(
-                f"SELECT length(events_json) FROM {_TABLE} WHERE path = ?", (path,)
+                f"SELECT events_bytes FROM {_TABLE} WHERE path = ?", (path,)
             ).fetchone()
             if row is None:
                 return
@@ -161,7 +187,13 @@ class CodexRolloutCache:
             self._entry_count -= 1
             self._event_bytes -= int(row[0] or 0)
             self._pending_writes += 1
-            self._maybe_commit()
+            if (
+                self._pending_writes >= COMMIT_EVERY_WRITES
+                or time.monotonic() - self._last_commit >= COMMIT_EVERY_SECONDS
+            ):
+                # Commit through the limit check: concurrent instances may have
+                # pushed the cache over its bounds while this one held pending writes.
+                self._prune_if_needed(force=True)
         except sqlite3.Error:
             self._disable()
 
@@ -193,14 +225,15 @@ class CodexRolloutCache:
         if not force and self._entry_count <= MAX_CACHE_ENTRIES and self._event_bytes <= MAX_CACHE_BYTES:
             return
         try:
+            # events_bytes is a stored integer, so a recount never reads payload text.
             self._entry_count, self._event_bytes = connection.execute(
-                f"SELECT COUNT(*), COALESCE(SUM(length(events_json)), 0) FROM {_TABLE}"
+                f"SELECT COUNT(*), COALESCE(SUM(events_bytes), 0) FROM {_TABLE}"
             ).fetchone()
             if self._entry_count <= MAX_CACHE_ENTRIES and self._event_bytes <= MAX_CACHE_BYTES:
                 self._maybe_commit(force=force)
                 return
             rows = connection.execute(
-                f"SELECT path, length(events_json) FROM {_TABLE} ORDER BY parsed_at_ns DESC, path DESC"
+                f"SELECT path, events_bytes FROM {_TABLE} ORDER BY parsed_at_ns DESC, path DESC"
             ).fetchall()
             kept_paths: set[str] = set()
             kept_bytes = 0
@@ -225,13 +258,13 @@ class CodexRolloutCache:
             return
         try:
             previous = connection.execute(
-                f"SELECT length(events_json) FROM {_TABLE} WHERE path = ?", (path,)
+                f"SELECT events_bytes FROM {_TABLE} WHERE path = ?", (path,)
             ).fetchone()
             connection.execute(
                 f"""
                 INSERT INTO {_TABLE} (
-                    path, device, inode, size, mtime_ns, ctime_ns, events_json, parsed_at_ns
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    path, device, inode, size, mtime_ns, ctime_ns, events_json, events_bytes, parsed_at_ns
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(path) DO UPDATE SET
                     device = excluded.device,
                     inode = excluded.inode,
@@ -239,9 +272,10 @@ class CodexRolloutCache:
                     mtime_ns = excluded.mtime_ns,
                     ctime_ns = excluded.ctime_ns,
                     events_json = excluded.events_json,
+                    events_bytes = excluded.events_bytes,
                     parsed_at_ns = excluded.parsed_at_ns
                 """,
-                (path, *signature, events_json, time.time_ns()),
+                (path, *signature, events_json, len(events_json), time.time_ns()),
             )
             if previous is None:
                 self._entry_count += 1
@@ -257,6 +291,10 @@ class CodexRolloutCache:
             ):
                 # Re-query counts so concurrent cache instances still prune together.
                 self._prune_if_needed(force=True)
+        except OverflowError:
+            # Unsigned filesystem ids can exceed SQLite's signed 64-bit integers.
+            # Skip caching this file instead of failing the whole source.
+            return
         except sqlite3.Error:
             self._disable()
 
@@ -282,7 +320,8 @@ class CodexRolloutCache:
 
         try:
             signature = _file_signature(source_path)
-        except OSError:
+        except (OSError, ValueError):
+            # ValueError covers paths with embedded nulls, which cannot be stated.
             self._delete(cache_key)
             return []
 
@@ -299,13 +338,12 @@ class CodexRolloutCache:
             return self._parse_safely(source_path, parser)
 
         if cached is not None and tuple(cached[:5]) == signature:
-            try:
-                cached_at = int(cached[6])
-            except (TypeError, ValueError, OverflowError):
-                cached_at = None
-            if cached_at is None or not 0 <= cached_at:
+            cached_at = cached[6]
+            now_ns = time.time_ns()
+            if type(cached_at) is not int or not 0 < cached_at <= now_ns:
+                # Missing, malformed or future timestamps cannot prove freshness.
                 self._delete(cache_key)
-            elif time.time_ns() - cached_at < CACHE_ENTRY_TTL_SECONDS * 1_000_000_000:
+            elif now_ns - cached_at < CACHE_ENTRY_TTL_SECONDS * 1_000_000_000:
                 try:
                     events = json.loads(cached[5])
                 except (TypeError, ValueError, RecursionError):
@@ -317,10 +355,10 @@ class CodexRolloutCache:
 
         # A parse can be long (minutes for giant rollouts) and the worker can be
         # killed mid-parse, so make completed work durable before starting it.
-        # Recount first: concurrent instances may have pushed the cache past its
-        # limits, and a forced commit must not bypass pruning.
-        self._prune_if_needed(force=True)
+        # Commit first, then prune: pruning then sees every row, including a
+        # concurrent instance's, so the configured bounds hold afterwards.
         self._commit_pending()
+        self._prune_if_needed(force=True)
         try:
             events = parser(source_path)
         except OSError:
@@ -331,7 +369,7 @@ class CodexRolloutCache:
             return events
         try:
             current_signature = _file_signature(source_path)
-        except OSError:
+        except (OSError, ValueError):
             self._delete(cache_key)
             return events
         if current_signature != signature:

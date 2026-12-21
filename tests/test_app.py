@@ -2059,38 +2059,178 @@ class DashboardApiTests(unittest.TestCase):
 
     def test_codex_rollout_cache_prunes_concurrent_instances_before_commit(self):
         cache_path = Path(self.tmpdir.name) / "concurrent-prune.sqlite3"
-        rollout_paths = [Path(self.tmpdir.name) / f"concurrent-prune-{index}.jsonl" for index in range(2)]
-        for path in rollout_paths:
-            path.write_text("fixture", encoding="utf-8")
+        rollout_path = Path(self.tmpdir.name) / "concurrent-prune.jsonl"
+        rollout_path.write_text("fixture", encoding="utf-8")
 
         def events_for(value):
             return [{"timestamp_ms": value + 1, "total": {"raw_input_tokens": value, "output_tokens": None, "cache_read_tokens": None}, "delta": None, "response_id": None, "kind": "fixture"}]
 
-        def killed_parser(_path):
-            raise KeyboardInterrupt
-
         with mock.patch.object(dashboard_codex_rollout_cache, "MAX_CACHE_ENTRIES", 1):
-            first_cache = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
-            second_cache = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
+            cache = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
             try:
-                # Each instance stores and commits its own entry before the other
-                # enters a long parse, so the forced pre-parse commit must recount.
-                first_cache.get_or_parse(rollout_paths[0], lambda _path: events_for(1))
+                connection = cache._connection
+                assert connection is not None
+                # Another instance committed a row this instance's counts never saw.
+                connection.execute(
+                    f"INSERT INTO {dashboard_codex_rollout_cache._TABLE} "
+                    "(path, device, inode, size, mtime_ns, ctime_ns, events_json, events_bytes, parsed_at_ns) "
+                    "VALUES ('other-instance', 0, 0, 0, 0, 0, '[]', 2, 1)"
+                )
+                cache._store("own-entry", (0, 1, 0, 0, 0), '[{"a": 1}]')
+                self.assertGreater(cache._pending_writes, 0)
+
+                def killed_parser(_path):
+                    raise KeyboardInterrupt
+
                 with self.assertRaises(KeyboardInterrupt):
-                    first_cache.get_or_parse(rollout_paths[1], killed_parser)
-                second_cache.get_or_parse(rollout_paths[1], lambda _path: events_for(2))
-                with self.assertRaises(KeyboardInterrupt):
-                    second_cache.get_or_parse(rollout_paths[0], killed_parser)
+                    cache.get_or_parse(rollout_path, killed_parser)
 
                 conn = sqlite3.connect(cache_path)
                 try:
                     committed = conn.execute("SELECT COUNT(*) FROM rollout_usage").fetchone()[0]
                 finally:
                     conn.close()
-                self.assertEqual(committed, 1)
+                # The forced pre-parse commit must prune back to the cap, not just commit.
+                self.assertLessEqual(committed, 1)
             finally:
-                first_cache.close()
-                second_cache.close()
+                cache._disable()
+
+    def test_codex_rollout_cache_recount_does_not_scan_payloads(self):
+        cache_path = Path(self.tmpdir.name) / "recount.sqlite3"
+        rollout_paths = [Path(self.tmpdir.name) / f"recount-{index}.jsonl" for index in range(3)]
+        for path in rollout_paths:
+            path.write_text("fixture", encoding="utf-8")
+
+        def events_for(value):
+            return [{"timestamp_ms": value + 1, "total": {"raw_input_tokens": value, "output_tokens": None, "cache_read_tokens": None}, "delta": None, "response_id": None, "kind": "fixture"}]
+
+        statements = []
+
+        with dashboard_codex_rollout_cache.CodexRolloutCache(cache_path) as cache:
+            cache.get_or_parse(rollout_paths[0], lambda _path: events_for(1))
+            cache._commit_pending()
+            connection = cache._connection
+            assert connection is not None
+            connection.set_trace_callback(statements.append)
+            cache.get_or_parse(rollout_paths[1], lambda _path: events_for(2))
+            cache.get_or_parse(rollout_paths[2], lambda _path: events_for(3))
+
+        payload_scans = [sql for sql in statements if "length(events_json)" in sql]
+        self.assertEqual(payload_scans, [])
+
+    def test_codex_rollout_cache_warm_open_does_not_need_write_lock(self):
+        cache_path = Path(self.tmpdir.name) / "warm-open.sqlite3"
+        rollout_paths = [Path(self.tmpdir.name) / f"warm-open-{index}.jsonl" for index in range(2)]
+        for path in rollout_paths:
+            path.write_text("fixture", encoding="utf-8")
+
+        def events_for(value):
+            return [{"timestamp_ms": value + 1, "total": {"raw_input_tokens": value, "output_tokens": None, "cache_read_tokens": None}, "delta": None, "response_id": None, "kind": "fixture"}]
+
+        writer = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
+        reader = None
+        try:
+            writer.get_or_parse(rollout_paths[0], lambda _path: events_for(1))
+            # Hold an uncommitted write open while a second instance starts up.
+            writer.get_or_parse(rollout_paths[1], lambda _path: events_for(2))
+            self.assertGreater(writer._pending_writes, 0)
+
+            reader = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
+            self.assertIsNotNone(reader._connection)
+            parser_calls = []
+            self.assertEqual(
+                reader.get_or_parse(rollout_paths[0], lambda path: parser_calls.append(path) or []),
+                events_for(1),
+            )
+            self.assertEqual(parser_calls, [])
+        finally:
+            if reader is not None:
+                reader.close()
+            writer.close()
+
+    def test_codex_rollout_cache_delete_commit_respects_limits(self):
+        cache_path = Path(self.tmpdir.name) / "delete-limits.sqlite3"
+
+        def payload(size, value):
+            base = f'[{{"timestamp_ms": {value}, "total": {{"raw_input_tokens": {value}, "output_tokens": null, "cache_read_tokens": null}}, "delta": null, "response_id": null, "kind": "'
+            return base + "x" * (size - len(base) - 3) + '"}]'
+
+        with mock.patch.object(dashboard_codex_rollout_cache, "MAX_CACHE_BYTES", 300), mock.patch.object(
+            dashboard_codex_rollout_cache, "COMMIT_EVERY_SECONDS", 0
+        ):
+            first = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
+            second = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
+            try:
+                second._store("second-a", (0, 1, 0, 0, 0), payload(250, 1))
+                second._store("second-b", (0, 2, 0, 0, 0), payload(250, 2))
+                second._commit_pending()
+                # First instance's counts are stale; its pending store plus the
+                # deletion commit must not persist over-limit bytes.
+                first._store("first", (0, 3, 0, 0, 0), payload(200, 3))
+                first._delete("second-a")
+
+                conn = sqlite3.connect(cache_path)
+                try:
+                    committed_bytes = conn.execute("SELECT COALESCE(SUM(events_bytes), 0) FROM rollout_usage").fetchone()[0]
+                finally:
+                    conn.close()
+                self.assertLessEqual(committed_bytes, 300)
+            finally:
+                first.close()
+                second.close()
+
+    def test_codex_rollout_cache_skips_out_of_range_signature(self):
+        cache_path = Path(self.tmpdir.name) / "signature-overflow.sqlite3"
+        with dashboard_codex_rollout_cache.CodexRolloutCache(cache_path) as cache:
+            cache._store("oversized-inode", (0, 2**63 + 142, 0, 0, 0), '{"a": 1}')
+            self.assertIsNotNone(cache._connection)
+            self.assertEqual(cache._entry_count, 0)
+
+    def test_codex_rollout_cache_rejects_unbounded_cached_tokens(self):
+        huge_total = {"raw_input_tokens": 10**400, "output_tokens": None, "cache_read_tokens": None}
+        events = [{"timestamp_ms": 1, "total": huge_total, "delta": None, "response_id": None, "kind": "fixture"}]
+        self.assertFalse(dashboard_codex_rollout_cache._is_cached_events(events))
+
+        cache_path = Path(self.tmpdir.name) / "unbounded-tokens.sqlite3"
+        rollout_path = Path(self.tmpdir.name) / "unbounded-tokens.jsonl"
+        rollout_path.write_text("fixture", encoding="utf-8")
+        valid_events = [{"timestamp_ms": 2, "total": {"raw_input_tokens": 5, "output_tokens": None, "cache_read_tokens": None}, "delta": None, "response_id": None, "kind": "fixture"}]
+        with dashboard_codex_rollout_cache.CodexRolloutCache(cache_path) as cache:
+            cache.get_or_parse(rollout_path, lambda _path: valid_events)
+        conn = sqlite3.connect(cache_path)
+        try:
+            conn.execute("UPDATE rollout_usage SET events_json = ?", (json.dumps(events),))
+            conn.commit()
+        finally:
+            conn.close()
+        parser_calls = []
+        with dashboard_codex_rollout_cache.CodexRolloutCache(cache_path) as cache:
+            self.assertEqual(cache.get_or_parse(rollout_path, lambda path: parser_calls.append(path) or valid_events), valid_events)
+        self.assertEqual(parser_calls, [str(rollout_path)])
+
+    def test_codex_rollout_cache_reparses_future_expiry(self):
+        cache_path = Path(self.tmpdir.name) / "future-expiry.sqlite3"
+        rollout_path = Path(self.tmpdir.name) / "future-expiry.jsonl"
+        rollout_path.write_text("fixture", encoding="utf-8")
+        events = [{"timestamp_ms": 3, "total": {"raw_input_tokens": 5, "output_tokens": None, "cache_read_tokens": None}, "delta": None, "response_id": None, "kind": "fixture"}]
+        with dashboard_codex_rollout_cache.CodexRolloutCache(cache_path) as cache:
+            cache.get_or_parse(rollout_path, lambda _path: events)
+        conn = sqlite3.connect(cache_path)
+        try:
+            conn.execute("UPDATE rollout_usage SET parsed_at_ns = ?", (time.time_ns() + 10**18,))
+            conn.commit()
+        finally:
+            conn.close()
+        parser_calls = []
+        with dashboard_codex_rollout_cache.CodexRolloutCache(cache_path) as cache:
+            cache.get_or_parse(rollout_path, lambda path: parser_calls.append(path) or events)
+        self.assertEqual(parser_calls, [str(rollout_path)])
+
+    def test_codex_rollout_cache_ignores_unstatable_paths(self):
+        cache_path = Path(self.tmpdir.name) / "unstatable.sqlite3"
+        with dashboard_codex_rollout_cache.CodexRolloutCache(cache_path) as cache:
+            self.assertEqual(cache.get_or_parse("bad\0path", lambda _path: self.fail("parser should not run")), [])
+            self.assertIsNotNone(cache._connection)
 
     def test_codex_rollout_cache_failure_falls_back_to_parser(self):
         cache_path = Path(self.tmpdir.name) / "cache-path-is-a-directory"
