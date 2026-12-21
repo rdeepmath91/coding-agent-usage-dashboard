@@ -219,9 +219,20 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
             # A finalized journal declares how many page records follow: they
             # must actually be there, or SQLite would "recover" a database from
             # a journal that never held them (resizing it to original_pages).
+            # 0xffffffff is SQLite's sentinel for "records to end of file", not
+            # a literal count.
             records = int.from_bytes(head[8:12], "big")
-            if records and size < sector_size + records * (page_size + 8):
+            if records != 0xFFFFFFFF and records and size < sector_size + records * (page_size + 8):
                 return False
+        if persist and size < 28:
+            return False
+        if persist and head[12:28] == b"\x00" * 16:
+            # A fully cleared header (a clean PERSIST leftover): no records are
+            # declared, so nothing can be recovered from it.
+            return True
+        if persist and size < max(sector_size, 512):
+            # An unsynced header must be a whole first sector.
+            return False
         return True
     # -shm: a full wal-index. Its header integers are in native byte order,
     # so the byte order is taken from iVersion and then applied to szPage too
@@ -249,6 +260,19 @@ def _page_size_of(header: bytes) -> int:
         return 0
     page_size = int.from_bytes(header[16:18], "big")
     return 65536 if page_size == 1 else page_size
+
+
+def _committed_state(signature: tuple) -> tuple:
+    """A signature without ctime: what identifies committed content.
+
+    ctime is the strongest identity for detecting a replacement, but a read-only
+    SQLite probe can refresh it on a journal, so comparisons made after such a
+    probe use this weaker view while keeping device, inode, size and mtime.
+    """
+    return tuple(
+        (entry[0],) + tuple(entry[1:5]) if entry[1] is not None else entry
+        for entry in signature
+    )
 
 
 def _size_metadata_valid(connection: sqlite3.Connection) -> bool | None:
@@ -360,7 +384,12 @@ def _readonly_classify(source: str, immutable: bool) -> tuple[int, bool]:
         version = int(connection.execute("PRAGMA user_version").fetchone()[0])
         if version > CACHE_SCHEMA_VERSION:
             return _CHILD_FUTURE_EXIT, False
-        return (1 if _classify_schema(connection) is not None else 0), False
+        kind = _classify_schema(connection)
+        if kind is None:
+            return 0, False
+        # A legacy schema is ours too: it is what an interrupted migration
+        # leaves behind, and refusing it would make that database unrecoverable.
+        return 1, False
     except sqlite3.OperationalError as error:
         # A hot rollback journal can only be rolled back by a read-write open.
         # The message text is not stable across versions, so use SQLite's own
@@ -370,7 +399,8 @@ def _readonly_classify(source: str, immutable: bool) -> tuple[int, bool]:
         needs_recovery = code in (_SQLITE_READONLY_ROLLBACK, _SQLITE_BUSY_RECOVERY) or "ROLLBACK" in name or "RECOVERY" in name
         return 0, needs_recovery
     except (sqlite3.Error, ValueError):
-        return 0, False
+        # Indeterminate: reported separately so the parent never remembers it.
+        return _CHILD_INDETERMINATE_EXIT, False
     finally:
         connection.close()
 
@@ -940,11 +970,14 @@ class CodexRolloutCache:
                     code = getattr(error, "sqlite_errorcode", None)
                     name = str(getattr(error, "sqlite_errorname", "") or "")
                     needs_recovery = code in (_SQLITE_READONLY_ROLLBACK, _SQLITE_BUSY_RECOVERY) or "ROLLBACK" in name or "RECOVERY" in name
-                    if needs_recovery and signature_at_preflight == _signature(self.path):
+                    if needs_recovery and (
+                        _committed_state(signature_at_preflight) == _committed_state(_signature(self.path))
+                    ):
                         # A hot journal of our own was already verified by the
                         # private copy: SQLite can only roll it back with a
-                        # read-write open, so proceed (the journal check below
-                        # still requires the verified identity).
+                        # read-write open, so proceed. Only the committed state
+                        # is compared: the guard's own read-only probe refreshes
+                        # a journal's ctime, which would otherwise reject itself.
                         pass
                     else:
                         # Without the guard reader the read-write close would
@@ -1129,10 +1162,12 @@ class CodexRolloutCache:
             connection = sqlite3.connect(copy, timeout=0.1)
             metadata: bool | None = True
             try:
-                # The recovered copy must itself be a current cache: recovering
-                # a future or foreign database in the original would modify it.
+                # The recovered copy must itself be our cache (current, or
+                # legacy from an interrupted migration): recovering a future or
+                # foreign database in the original would modify it.
                 version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-                owned = version <= CACHE_SCHEMA_VERSION and _classify_schema(connection) == "current"
+                kind = _classify_schema(connection) if version <= CACHE_SCHEMA_VERSION else None
+                owned = kind in ("current", "legacy")
                 if owned:
                     # Its own size metadata must be valid too, or the live
                     # open would reject it after recovering the original. Only
@@ -1210,6 +1245,10 @@ class CodexRolloutCache:
             # A hot journal: recoverable by a read-write open, so this is not
             # memoized as a final verdict.
             return "recoverable"
+        if completed.returncode == _CHILD_INDETERMINATE_EXIT:
+            # The child could not decide (an I/O error, a lock): refusing now is
+            # right, but remembering it would make the failure permanent.
+            return "foreign"
         verdict = "owned" if completed.returncode == 0 else "foreign"
         if len(_PREFLIGHT_MEMO) > 4096:
             _PREFLIGHT_MEMO.clear()
@@ -1220,6 +1259,10 @@ class CodexRolloutCache:
         """Make the cache and its sidecars private; False if that is impossible."""
         if self.path is None:
             return False
+        # Everything is checked before anything is changed: a failure on a later
+        # file must not leave earlier permissions already tightened on a cache
+        # that initialization then refuses.
+        pending = []
         for suffix in ("", "-wal", "-shm", "-journal"):
             candidate = Path(str(self.path) + suffix)
             try:
@@ -1228,10 +1271,15 @@ class CodexRolloutCache:
                 if candidate.is_symlink() or not candidate.is_file():
                     # A symlinked sidecar would chmod an unrelated target.
                     return False
+                if stat_module.S_IMODE(os.lstat(candidate).st_mode) != 0o600:
+                    pending.append(candidate)
+            except OSError:
+                return False
+        for candidate in pending:
+            try:
                 # Only when needed: a chmod changes ctime, which is part of the
                 # identity a concurrent opener compares against.
-                if stat_module.S_IMODE(os.lstat(candidate).st_mode) != 0o600:
-                    os.chmod(candidate, 0o600, follow_symlinks=False)
+                os.chmod(candidate, 0o600, follow_symlinks=False)
             except OSError:
                 return False
         return True
@@ -1263,15 +1311,10 @@ class CodexRolloutCache:
                 connection.execute(
                     f"ALTER TABLE {_TABLE} ADD COLUMN events_bytes INTEGER NOT NULL DEFAULT 0"
                 )
-                # Existing rows get their real size before this commits: an
-                # interrupted migration must never leave a committed v2
-                # aggregate that overflows.
-                connection.execute(
-                    f"UPDATE {_TABLE} SET events_bytes = length(events_json) WHERE events_bytes = 0 AND length(events_json) > 0"
-                )
-                if _size_metadata_valid(connection) is not True:
-                    connection.rollback()
-                    return False
+                # The rows are backfilled by the bounded, resumable batch loop
+                # below, each batch validated before it commits: a single
+                # whole-table UPDATE here would block a worker for minutes and
+                # leave a database too large to recover if interrupted.
                 connection.commit()
                 kind = "current"
             if kind == "current":
