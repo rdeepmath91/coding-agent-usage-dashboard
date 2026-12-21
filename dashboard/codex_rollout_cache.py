@@ -141,26 +141,27 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
             return False
         # The header is 32 bytes and each frame is 24 bytes plus one page. An
         # interrupted writer can leave a partial frame (even the first one),
-        # which SQLite itself ignores on recovery, so only a complete-partial
-        # tail is required rather than an exact multiple.
-        frame_size = 24 + page_size
-        remainder = (size - 32) % frame_size
-        return size >= 32 and (remainder == 0 or (size - 32) // frame_size > 0)
+        # which SQLite itself ignores on recovery, so anything from the header
+        # plus a frame header upward is accepted.
+        return size >= 32 + 24
     if suffix == "-journal":
         # A rollback journal starts with its magic, or with zeros when the
         # header is written lazily (PERSIST mode, interrupted initialization).
         return head[:8] == _ROLLBACK_JOURNAL_MAGIC or head[:8] == b"\x00" * 8
-    # -shm: a full wal-index, whose header starts with iVersion in native
-    # byte order and whose szPage field is a valid SQLite page size.
+    # -shm: a full wal-index. Its header integers are in native byte order,
+    # so the byte order is taken from iVersion and then applied to szPage too
+    # (offset 14); SQLite encodes a 65536-byte page as 1, and zero is a valid
+    # index for an empty WAL.
     if size < 32768 or size % 32768:
         return False
     version = head[0:4]
-    version_value = int.from_bytes(version, "little")
-    if version_value != _WAL_INDEX_VERSION and int.from_bytes(version, "big") != _WAL_INDEX_VERSION:
+    if int.from_bytes(version, "little") == _WAL_INDEX_VERSION:
+        order = "little"
+    elif int.from_bytes(version, "big") == _WAL_INDEX_VERSION:
+        order = "big"
+    else:
         return False
-    # szPage is a 16-bit field at offset 14, in native byte order; SQLite
-    # encodes a 65536-byte page as 1. Zero is a valid index for an empty WAL.
-    page_size = int.from_bytes(head[14:16], "little")
+    page_size = int.from_bytes(head[14:16], order)
     if page_size == 0:
         return True
     if page_size == 1:
@@ -837,11 +838,19 @@ class CodexRolloutCache:
         if self.path is None:
             return None
         try:
-            if os.path.getsize(self.path) > _RECOVERY_COPY_LIMIT_BYTES:
-                # A very large database with a hot journal is almost certainly
-                # not this small cache; refuse rather than copy it on every open.
-                return None
+            main_size = os.path.getsize(self.path)
+            sidecar_sizes = [
+                os.path.getsize(str(self.path) + suffix)
+                for suffix in ("-wal", "-journal")
+                if os.path.lexists(str(self.path) + suffix)
+            ]
         except OSError:
+            return None
+        # The whole copy is bounded, not just the main file: a hot journal can
+        # be as large as the database itself.
+        if main_size + sum(sidecar_sizes) > _RECOVERY_COPY_LIMIT_BYTES:
+            # Implausibly large for this small cache: refuse instead of copying
+            # it again on every open.
             return None
         scratch = tempfile.mkdtemp(prefix=_PREFLIGHT_PREFIX)
         try:
@@ -857,8 +866,10 @@ class CodexRolloutCache:
                     shutil.copyfile(sidecar, str(copy) + suffix)
             connection = sqlite3.connect(copy, timeout=0.1)
             try:
+                # The recovered copy must itself be a current cache: recovering
+                # a future or foreign database in the original would modify it.
                 version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-                return version <= CACHE_SCHEMA_VERSION and _classify_schema(connection) is not None
+                return version <= CACHE_SCHEMA_VERSION and _classify_schema(connection) == "current"
             finally:
                 connection.close()
         except (OSError, sqlite3.Error, ValueError):
@@ -874,10 +885,16 @@ class CodexRolloutCache:
             sidecars = []
             for suffix in ("-wal", "-shm", "-journal"):
                 try:
-                    sidecar_stat = os.stat(str(self.path) + suffix)
+                    sidecar_stat = os.lstat(str(self.path) + suffix)
                 except OSError:
                     sidecars.append((suffix, None, None, None))
                 else:
+                    # A symlink (or anything else that is not a regular file) is
+                    # never trusted, even when a memoized verdict exists: the
+                    # memo key uses these identity fields, so the type check has
+                    # to happen before the lookup, not only inside the child.
+                    if not stat_module.S_ISREG(sidecar_stat.st_mode):
+                        return "foreign"
                     sidecars.append((suffix, sidecar_stat.st_size, sidecar_stat.st_mtime_ns, sidecar_stat.st_ino))
             # Sidecar state is part of the memo key: a WAL that grows or is
             # replaced changes what the committed state contains, and a journal
