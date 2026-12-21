@@ -155,10 +155,9 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
             return False
         return True
     if suffix == "-journal":
-        # A rollback journal starts with its magic, or is fully zeroed when its
-        # header was cleared (PERSIST mode). Only the header is examined, and a
-        # zero header must be zero throughout: a few zero bytes followed by
-        # arbitrary data is not a cleared journal.
+        # A rollback journal either starts with its magic, or is a zeroed
+        # header left by PERSIST mode. A zero header must be zero throughout:
+        # a few zero bytes followed by arbitrary data is not a cleared journal.
         return head[:8] == _ROLLBACK_JOURNAL_MAGIC or head == b"\x00" * len(head)
     # -shm: a full wal-index. Its header integers are in native byte order,
     # so the byte order is taken from iVersion and then applied to szPage too
@@ -203,12 +202,12 @@ def _bounded_copy(source: Path, destination: Path, budget: int) -> int | None:
                 chunk = reader.read(min(1024 * 1024, budget - copied))
                 if not chunk:
                     # No more data within the budget: only a complete source
-                    # counts, so check for a byte beyond it.
+                    # counts, so check for a byte beyond it (reader still open).
                     return copied if not reader.read(1) else None
                 writer.write(chunk)
                 copied += len(chunk)
-        # The budget is exhausted: a source larger than it is incomplete.
-        return copied if not reader.read(1) else None
+            # The budget is exhausted: a source larger than it is incomplete.
+            return copied if not reader.read(1) else None
     except OSError:
         return None
 
@@ -312,6 +311,11 @@ def _classify_copy(source: str, scratch: str) -> int:
     # trusted from the immutable view alone.
     immutable, _ = _readonly_classify(source, immutable=True)
     pending_journal = os.path.lexists(source + "-journal")
+    if pending_journal and _RECOVERY_MEMO.get(_signature(Path(source))) is False:
+        # Already proven unrecoverable for exactly this file state. Checked
+        # before any live open, because a read-only open can still refresh the
+        # journal's ctime and defeat the memo.
+        return 0
     if immutable == 1 and pending_journal:
         # A PERSIST-mode journal is a legitimate part of a cache that keeps its
         # header between transactions, and a read-only open would not change
@@ -770,12 +774,13 @@ class CodexRolloutCache:
                 if verdict == "recoverable":
                     # Our own interrupted write left a hot journal. SQLite can
                     # only roll it back with a read-write open, so verify with a
-                    # private copy first (the original stays untouched).
-                    recovered = self._recover_copy()
+                    # private copy first (the original stays untouched). The
+                    # signature is the one recovery verified, not a fresh one:
+                    # anything that changed since must fail the later check.
+                    recovered, signature_at_preflight = self._recover_copy()
                     if recovered is None:
                         self.path = None
                         return
-                    signature_at_preflight = _signature(self.path)
                     verdict = "owned" if recovered else "foreign"
                 if verdict != "owned":
                     # Never touch a file that is not this cache's database: no
@@ -802,11 +807,17 @@ class CodexRolloutCache:
             # re-probes). -shm is excluded because readers update it.
             guard: sqlite3.Connection | None = None
             if exists:
-                before = {entry[0]: entry for entry in signature_at_preflight if entry[1] is not None}
-                # Only files that already existed are compared: the read-only
-                # probe may create an empty -wal and a -shm, and those are
-                # transient SQLite artifacts, not committed state.
-                after = {entry[0]: entry for entry in _signature(self.path) if entry[0] in before}
+                before = {entry[0]: entry for entry in signature_at_preflight}
+                after = {entry[0]: entry for entry in _signature(self.path)}
+                for key, value in after.items():
+                    if key in before:
+                        continue
+                    # The only tolerated addition is a transient SQLite artifact
+                    # beside a database that had neither: -shm, or an empty -wal.
+                    if value[1] is None or not (key.endswith("-shm") or (key.endswith("-wal") and value[3] == 0)):
+                        self.path = None
+                        return
+                    before[key] = value
                 if before != after:
                     self.path = None
                     return
@@ -863,9 +874,18 @@ class CodexRolloutCache:
                 return
             # Counts are read before any persistent change: a cache whose own
             # metadata is malformed is refused without being chmodded or
-            # switched to WAL.
+            # switched to WAL. They are only validated here; the values used
+            # for admission are refreshed after the journal-mode switch below.
             counts = self._counts()
             if counts is None:
+                self._disable()
+                return
+            # A malformed events_bytes only fails when it is summed, so it is
+            # read here too: the covering index makes this a cheap index scan,
+            # and it must happen before any chmod or journal-mode change.
+            try:
+                connection.execute(f"SELECT MAX(events_bytes) FROM {_TABLE}").fetchone()
+            except sqlite3.Error:
                 self._disable()
                 return
             # Everything is verified: only now change permissions.
@@ -883,8 +903,8 @@ class CodexRolloutCache:
                 self._disable()
                 return
             self._release_guard()
-            # Read the version before the counts: a commit in between then only
-            # makes the counts newer than the version, never stale-but-current.
+            # Version before counts: a commit in between then only makes the
+            # counts newer than the version, never stale-but-current.
             self._data_version_seen = self._data_version()
             self._entry_count, self._event_bytes = counts
             self._prune_if_needed()
@@ -916,15 +936,17 @@ class CodexRolloutCache:
             return "foreign"
         return self._classify_in_child()
 
-    def _recover_copy(self) -> bool | None:
+    def _recover_copy(self) -> tuple[bool | None, tuple]:
         """Whether a private copy of this database recovers to our schema.
 
         Only used for this application's own cache when a hot journal blocks a
         read-only open. SQLite rolls the journal back in a private copy, so the
         original files are never modified; None means the check was impossible.
+        Returns the verdict and the signature that was actually verified, so the
+        caller can require that exact state at the live open.
         """
         if self.path is None:
-            return None
+            return None, ()
         try:
             signature = _signature(self.path)
             main_size = os.path.getsize(self.path)
@@ -934,18 +956,18 @@ class CodexRolloutCache:
                 if os.path.lexists(str(self.path) + suffix)
             ]
         except OSError:
-            return None
+            return None, ()
         # The whole copy is bounded, not just the main file: a hot journal can
         # be as large as the database itself.
         if main_size + sum(sidecar_sizes) > _RECOVERY_COPY_LIMIT_BYTES:
             # Implausibly large for this small cache: refuse instead of copying
             # it again on every open.
             _RECOVERY_MEMO[signature] = False
-            return None
+            return None, ()
         # A definitive refusal for this exact file state is remembered: without
         # it, every open would copy the same large journal again.
         if _RECOVERY_MEMO.get(signature) is False:
-            return None
+            return None, ()
         scratch = tempfile.mkdtemp(prefix=_PREFLIGHT_PREFIX)
         try:
             Path(scratch, _scratch_marker()).touch()
@@ -957,36 +979,45 @@ class CodexRolloutCache:
             budget = _RECOVERY_COPY_LIMIT_BYTES
             copied = _bounded_copy(self.path, copy, budget)
             if copied is None:
-                return None
+                return None, ()
             budget -= copied
             for suffix in ("-wal", "-journal"):
                 sidecar = str(self.path) + suffix
                 if os.path.lexists(sidecar):
                     # Only regular files: a symlinked sidecar would copy its target.
                     if os.path.islink(sidecar) or not os.path.isfile(sidecar):
-                        return None
+                        return None, ()
                     written = _bounded_copy(Path(sidecar), Path(str(copy) + suffix), budget)
                     if written is None:
-                        return None
+                        return None, ()
                     budget -= written
-            # The identity captured before copying must still hold: if the files
-            # were replaced meanwhile, this verdict describes something else.
+            # The identity captured before copying must still hold, and it is
+            # this verified signature that the caller must require at the live
+            # open: if the files were replaced meanwhile, this verdict describes
+            # something else.
             if _signature(self.path) != signature:
-                return None
+                return None, ()
             connection = sqlite3.connect(copy, timeout=0.1)
             try:
                 # The recovered copy must itself be a current cache: recovering
                 # a future or foreign database in the original would modify it.
                 version = int(connection.execute("PRAGMA user_version").fetchone()[0])
                 owned = version <= CACHE_SCHEMA_VERSION and _classify_schema(connection) == "current"
+                if owned:
+                    # Its own size metadata must be readable too, or the live
+                    # open would reject it after recovering the original.
+                    try:
+                        connection.execute(f"SELECT COUNT(*), COALESCE(SUM(events_bytes), 0) FROM {_TABLE}").fetchone()
+                    except sqlite3.Error:
+                        owned = False
             finally:
                 connection.close()
             if not owned:
                 # Definitive for this file state, unlike an I/O failure.
                 _RECOVERY_MEMO[signature] = False
-            return owned
+            return owned, signature
         except (OSError, sqlite3.Error, ValueError):
-            return None
+            return None, ()
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
 
@@ -1101,6 +1132,14 @@ class CodexRolloutCache:
                 connection.commit()
                 kind = "current"
             if kind == "current":
+                # Existing size metadata must be readable before anything is
+                # changed: a malformed value would otherwise be discovered only
+                # after a migration had already altered the database.
+                try:
+                    connection.execute(f"SELECT COUNT(*), COALESCE(SUM(events_bytes), 0) FROM {_TABLE}").fetchone()
+                except sqlite3.Error:
+                    connection.rollback()
+                    return False
                 # Repair rows the migration has not sized yet, in bounded batches
                 # keyed by rowid (a legacy cache may hold NULL paths), each checked
                 # for progress so a stuck batch cannot loop forever.
