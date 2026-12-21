@@ -143,7 +143,20 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
         # interrupted writer can leave a partial frame (even the first one),
         # which SQLite itself ignores on recovery, so anything from the header
         # plus a frame header upward is accepted.
-        return size >= 32 + 24
+        if size < 32 + 24:
+            return False
+        # A frame's first field is its page number, which SQLite always writes
+        # as a real page of this database; a zero or impossible one means the
+        # file is not this database's WAL.
+        if len(head) >= 36:
+            page_number = int.from_bytes(head[32:36], "big")
+            try:
+                pages = max(1, -(-os.path.getsize(str(database)) // page_size))
+            except OSError:
+                pages = 1
+            if page_number < 1 or page_number > pages:
+                return False
+        return True
     if suffix == "-journal":
         # A rollback journal starts with its magic, or with zeros when the
         # header is written lazily (PERSIST mode, interrupted initialization).
