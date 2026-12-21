@@ -84,6 +84,9 @@ _PREFLIGHT_PREFIX = "codex-cache-preflight-"
 _WAL_MAGICS = (0x377F0682, 0x377F0683)
 _WAL_INDEX_VERSION = 3007000
 _ROLLBACK_JOURNAL_MAGIC = b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7"
+# SQLite's sector size is a power of two from 32 to 65536 (SQLITE_MIN_SECTORSIZE
+# is 32, not the more familiar 512).
+_SECTOR_SIZES = (32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536)
 _CHILD_FUTURE_EXIT = 3
 _CHILD_RECOVERY_EXIT = 4
 # A hot-journal check copies the database; refuse anything implausibly large.
@@ -101,6 +104,24 @@ _CHILD_BOOTSTRAP = (
     "sys.exit(m._preflight_child_main(sys.argv[2]))"
 )
 _timezone_cache: dict[tuple, str] = {}
+
+
+def _wal_checksum(data: bytes, magic: int) -> tuple[int, int]:
+    """SQLite's WAL header checksum over the first 24 bytes.
+
+    The low bit of the magic declares the byte order the checksum words were
+    summed in (0 = little-endian, 1 = big-endian), exactly as SQLite's
+    walChecksumBytes does; the two results are stored big-endian in the header.
+    """
+    order = "big" if magic & 1 else "little"
+    words = [int.from_bytes(data[offset:offset + 4], order) for offset in range(0, len(data), 4)]
+    mask = 0xFFFFFFFF
+    total = 0
+    total2 = 0
+    for index in range(0, len(words), 2):
+        total = (total + words[index] + total2) & mask
+        total2 = (total2 + words[index + 1] + total) & mask
+    return total, total2
 
 
 def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
@@ -145,6 +166,14 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
         # writes, so such a file is not a WAL.
         if int.from_bytes(head[4:8], "big") != _WAL_INDEX_VERSION:
             return False
+        # The 32-byte header ends with a checksum over its first 24 bytes: it is
+        # mandatory, and it is what distinguishes a real header from data that
+        # merely starts with the magic.
+        if len(head) < 32:
+            return False
+        stored = int.from_bytes(head[24:28], "big"), int.from_bytes(head[28:32], "big")
+        if stored != _wal_checksum(head[:24], int.from_bytes(head[0:4], "big")):
+            return False
         # Interrupted writers leave partial frames that SQLite itself ignores,
         # and an interrupted writer can even stop right after the 32-byte
         # header (before any frame header), which SQLite recovers cleanly. So a
@@ -176,13 +205,22 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
         persist = head[:12] == b"\x00" * 12
         if not magic and not persist:
             return False
-        return (
-            original_pages > 0
-            and sector_size in (512, 1024, 2048, 4096, 8192, 16384, 32768, 65536)
-            and 512 <= page_size <= 65536
-            and page_size % 512 == 0
-            and page_size & (page_size - 1) == 0
-        )
+        if (
+            original_pages <= 0
+            or sector_size not in _SECTOR_SIZES
+            or not 512 <= page_size <= 65536
+            or page_size % 512
+            or page_size & (page_size - 1)
+        ):
+            return False
+        if magic:
+            # A finalized journal declares how many page records follow: they
+            # must actually be there, or SQLite would "recover" a database from
+            # a journal that never held them (resizing it to original_pages).
+            records = int.from_bytes(head[8:12], "big")
+            if records and size < sector_size + records * (page_size + 8):
+                return False
+        return True
     # -shm: a full wal-index. Its header integers are in native byte order,
     # so the byte order is taken from iVersion and then applied to szPage too
     # (offset 14); SQLite encodes a 65536-byte page as 1, and zero is a valid
@@ -892,7 +930,11 @@ class CodexRolloutCache:
                 except (sqlite3.Error, ValueError):
                     if guard is not None:
                         guard.close()
-                    guard = None
+                    # Without the guard reader the read-write close would
+                    # checkpoint a refused database's WAL into it (and delete
+                    # the WAL), so the open is refused instead of continued.
+                    self.path = None
+                    return
             try:
                 connection = sqlite3.connect(self.path, timeout=0.1)
             except sqlite3.Error:
