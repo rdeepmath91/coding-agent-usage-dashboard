@@ -182,7 +182,14 @@ def _cleared_records_ok(sidecar: Path, database: Path) -> bool:
             page_number = int.from_bytes(first, "big")
             # A record's page number never exceeds the database it belongs to
             # (with slack for pages freed since).
-            return 1 <= page_number <= db_pages + 1024
+            if not 1 <= page_number <= db_pages + 1024:
+                return False
+            # Page 1 must carry the SQLite header: a plausible number alone is
+            # not proof that this is a page record.
+            if page_number != 1:
+                return True
+            page = first + handle.read(page_size - 4)
+            return page[:16] == b"SQLite format 3\x00"
     except FileNotFoundError:
         return False
 
@@ -205,6 +212,10 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
     # Only a regular file can be a SQLite sidecar: reading a symlink or a device
     # would touch something that is not this database's file at all.
     if not stat_module.S_ISREG(info.st_mode):
+        return False
+    if info.st_nlink > 1:
+        # A hardlinked sidecar is shared with some other name: SQLite would
+        # overwrite that other file, so it is never treated as ours.
         return False
     size = info.st_size
     if size == 0:
@@ -358,6 +369,49 @@ def _fit_batch(batch: list[tuple], byte_budget: int) -> list[tuple]:
     return batch
 
 
+def _projected_total_valid(connection: sqlite3.Connection) -> bool:
+    """Whether the aggregate after the pending backfill fits a SQLite integer."""
+    try:
+        projected = connection.execute(
+            f"SELECT COALESCE(SUM(CASE WHEN events_bytes = 0 THEN length(CAST(events_json AS BLOB)) ELSE events_bytes END), 0) "
+            f"FROM {_TABLE}"
+        ).fetchone()[0]
+    except sqlite3.Error:
+        return False
+    return 0 <= int(projected or 0) <= _SQLITE_INT_MAX
+
+
+def _pending_backfill_count(connection: sqlite3.Connection) -> int | None:
+    """How many non-empty payloads are still marked unsized, or None on error."""
+    try:
+        return int(
+            connection.execute(
+                f"SELECT COUNT(*) FROM {_TABLE} WHERE events_bytes = 0 AND length(CAST(events_json AS BLOB)) > 0"
+            ).fetchone()[0]
+        )
+    except sqlite3.Error:
+        return None
+
+
+def _readonly_identity(source: str) -> tuple[int, str | None]:
+    """The version and schema kind of a database, read without any side effect.
+
+    Used where a hot journal may exist: an immutable read sees the main file
+    alone and creates nothing.
+    """
+    try:
+        connection = sqlite3.connect(f"file:{quote(source)}?mode=ro&immutable=1", uri=True, timeout=0.1)
+    except sqlite3.Error:
+        return CACHE_SCHEMA_VERSION + 1, None
+    try:
+        version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+        return version, _classify_schema(connection)
+    except (sqlite3.Error, ValueError):
+        return CACHE_SCHEMA_VERSION + 1, None
+    finally:
+        connection.close()
+
+
 def _size_metadata_valid(connection: sqlite3.Connection) -> bool | None:
     """Whether stored events_bytes values form a usable total.
 
@@ -504,14 +558,20 @@ def _classify_copy(source: str, scratch: str) -> int:
     # opens the database: even a read-only SQLite open can overwrite an
     # unrelated -shm/-wal and delete a -journal.
     for suffix in ("-wal", "-shm", "-journal"):
-        if os.path.lexists(source + suffix):
-            try:
-                belongs = _sidecar_belongs_to(Path(source), suffix)
-            except OSError:
-                # An unreadable sidecar is not a verdict about the database.
-                return _CHILD_INDETERMINATE_EXIT
-            if not belongs:
-                return 0
+        target = source + suffix
+        try:
+            # lstat, not lexists: lexists reports an I/O error as absence, which
+            # would skip validation entirely.
+            os.lstat(target)
+        except FileNotFoundError:
+            continue
+        try:
+            belongs = _sidecar_belongs_to(Path(source), suffix)
+        except OSError:
+            # An unreadable sidecar is not a verdict about the database.
+            return _CHILD_INDETERMINATE_EXIT
+        if not belongs:
+            return 0
     # An immutable read ignores any WAL or journal and creates no sidecar
     # files, so a cleanly closed database is classified without SQLite
     # touching anything. A journal may still be hot, though: it is never
@@ -1041,12 +1101,21 @@ class CodexRolloutCache:
                 # reservation is still honored: a -shm hardlinked to a rollout
                 # would be overwritten by SQLite.
                 shm = str(self.path) + "-shm"
-                if os.path.lexists(shm):
-                    try:
-                        if not stat_module.S_ISREG(os.lstat(shm).st_mode) or _aliases(Path(shm), reservation):
-                            self.path = None
-                            return
-                    except OSError:
+                try:
+                    shm_info = os.lstat(shm)
+                except FileNotFoundError:
+                    shm_info = None
+                except OSError:
+                    self.path = None
+                    return
+                if shm_info is not None:
+                    if (
+                        not stat_module.S_ISREG(shm_info.st_mode)
+                        # A hardlinked -shm is shared with another name, which
+                        # SQLite would overwrite: never ours.
+                        or shm_info.st_nlink > 1
+                        or _aliases(Path(shm), reservation)
+                    ):
                         self.path = None
                         return
                 # One read-only connection does double duty: its read makes it a
@@ -1129,6 +1198,17 @@ class CodexRolloutCache:
             if kind == "current" and not _size_metadata_valid(connection):
                 self._disable()
                 return
+            # A completed v2 cache has no pending backfill: a non-empty payload
+            # still marked zero would be excluded from the byte budget forever.
+            if kind == "current" and version == CACHE_SCHEMA_VERSION and _pending_backfill_count(connection) != 0:
+                self._disable()
+                return
+            # The aggregate the migration would produce is validated here too:
+            # discovering an overflow inside the migration would happen after
+            # the first chmod.
+            if kind == "current" and not _projected_total_valid(connection):
+                self._disable()
+                return
             # Migration writes usage payloads, so its targets are made private
             # first: a later refusal must not leave them committed into a
             # world-readable WAL. This only tightens permissions (no schema
@@ -1168,11 +1248,21 @@ class CodexRolloutCache:
                     self._disable()
                     return
             self._release_guard()
-            # Counts are read only now, after the journal-mode setup, and the
-            # data version is read first: a commit in between then only makes
-            # the counts newer than the version, never stale-but-current.
-            self._data_version_seen = self._data_version()
-            counts = self._counts()
+            try:
+                # Counts are read only now, after the journal-mode setup, and
+                # the data version is read first: a commit in between then only
+                # makes the counts newer than the version, never stale-but-
+                # current. The first real WAL access can fail after the mode
+                # switch succeeded, so it shares the setup's failure handling.
+                self._data_version_seen = self._data_version()
+                counts = self._counts()
+            except sqlite3.Error:
+                try:
+                    connection.execute("PRAGMA journal_mode = DELETE")
+                except sqlite3.Error:
+                    pass
+                self._disable()
+                return
             if counts is None:
                 self._disable()
                 return
@@ -1302,6 +1392,14 @@ class CodexRolloutCache:
                 # legacy/empty table is refused there, so it must not be
                 # recovered here (recovery would truncate a refused database).
                 owned = kind == "current" or (kind == "legacy" and version < CACHE_SCHEMA_VERSION) or (kind == "empty" and version < CACHE_SCHEMA_VERSION)
+                if kind == "empty":
+                    # Recovering to an empty schema discards whatever the main
+                    # file holds now. It is only ours when the main file does
+                    # not itself identify a foreign database (a future version,
+                    # a foreign application id or a foreign schema): a hot
+                    # journal must never authorize replacing one.
+                    main_version, main_kind = _readonly_identity(str(self.path))
+                    owned = owned and main_version <= CACHE_SCHEMA_VERSION and main_kind in ("empty", "legacy", "current")
                 if owned and kind == "current":
                     # Its own size metadata must be valid too, or the live
                     # open would reject it after recovering the original. Only
@@ -1343,8 +1441,10 @@ class CodexRolloutCache:
             for suffix in ("-wal", "-shm", "-journal"):
                 try:
                     sidecar_stat = os.lstat(str(self.path) + suffix)
-                except OSError:
+                except FileNotFoundError:
                     sidecars.append((suffix, None, None, None))
+                # Any other stat error propagates (caught below): it is not
+                # absence, and treating it as one would skip validation.
                 else:
                     # A symlink (or anything else that is not a regular file) is
                     # never trusted, even when a memoized verdict exists: the
