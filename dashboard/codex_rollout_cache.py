@@ -9,6 +9,7 @@ import sqlite3
 import time
 from pathlib import Path
 from typing import Callable
+from urllib.parse import quote
 
 CACHE_SCHEMA_VERSION = 2
 MAX_CACHE_ENTRIES = 8192
@@ -35,15 +36,23 @@ MAX_TOKEN_VALUE = 10**12
 # A single rollout cannot produce more events than this; bounds decode work per entry.
 MAX_CACHE_EVENTS_PER_ENTRY = 2_000_000
 _TABLE = "rollout_usage"
-_EVENT_FIELDS = frozenset({"timestamp_ms", "total", "delta", "response_id", "kind"})
-_TOKEN_FIELDS = frozenset({"raw_input_tokens", "output_tokens", "cache_read_tokens"})
+_TABLE_INDEXES = frozenset({f"{_TABLE}_parsed_at", f"{_TABLE}_events_bytes"})
+_EVENT_FIELDS = ("timestamp_ms", "total", "delta", "response_id", "kind")
+_TOKEN_FIELDS = ("raw_input_tokens", "output_tokens", "cache_read_tokens")
+_LEGACY_COLUMNS = frozenset(
+    {"path", "device", "inode", "size", "mtime_ns", "ctime_ns", "events_json", "parsed_at_ns"}
+)
+_CURRENT_COLUMNS = _LEGACY_COLUMNS | {"events_bytes"}
+# Parser output can depend on the local timezone (naive timestamps become local ms),
+# so entries are keyed by timezone context as well as path.
+_TZ_CONTEXT = "|".join(time.tzname)
 
 
 def _is_usage_fields(value: object) -> bool:
     if value is None:
         return True
-    # Hot path: avoid building sets per event. Field names are fixed below.
-    if type(value) is not dict or len(value) != 3:
+    # Hot path: avoid building sets per event.
+    if type(value) is not dict or len(value) != len(_TOKEN_FIELDS):
         return False
     raw = value.get("raw_input_tokens")
     output = value.get("output_tokens")
@@ -60,13 +69,12 @@ def _is_usage_fields(value: object) -> bool:
 
 def _is_cached_events(events: object) -> bool:
     """Check that decoded cache data matches the parser's event contract."""
-    # Size cap and count first: most entries fail cheaply, and only survivors
-    # build the per-event structures needed for the full contract check.
     if not isinstance(events, list) or len(events) > MAX_CACHE_EVENTS_PER_ENTRY:
         return False
-    fields = _EVENT_FIELDS
     for event in events:
-        if type(event) is not dict or len(event) != 5 or set(event) != fields:
+        if type(event) is not dict or len(event) != len(_EVENT_FIELDS):
+            return False
+        if any(field not in event for field in _EVENT_FIELDS):
             return False
         timestamp = event["timestamp_ms"]
         if timestamp is not None and (
@@ -102,6 +110,34 @@ def _row_bytes(value: object) -> int | None:
     return value
 
 
+def _classify_schema(connection: sqlite3.Connection) -> str | None:
+    """Return 'empty', 'legacy' or 'current' for this cache's database, else None.
+
+    Only the exact known cache shapes qualify: any other table, view, trigger or
+    index means the file belongs to something else and must not be modified.
+    """
+    try:
+        rows = connection.execute(
+            "SELECT type, name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'"
+        ).fetchall()
+        if any(kind not in ("table", "index") for kind, _ in rows):
+            return None
+        tables = {name for kind, name in rows if kind == "table"}
+        indexes = {name for kind, name in rows if kind == "index"}
+        if tables - {_TABLE} or indexes - _TABLE_INDEXES:
+            return None
+        if not tables:
+            return "empty" if not rows else None
+        columns = {row[1] for row in connection.execute(f"PRAGMA table_info({_TABLE})").fetchall()}
+    except sqlite3.Error:
+        return None
+    if columns == _CURRENT_COLUMNS:
+        return "current"
+    if columns == _LEGACY_COLUMNS:
+        return "legacy"
+    return None
+
+
 class CodexRolloutCache:
     """Cache selected usage events by path and cheap filesystem metadata.
 
@@ -120,17 +156,31 @@ class CodexRolloutCache:
             return
 
         try:
-            self.path = Path(os.path.expanduser(os.fspath(path)))
+            raw = os.fspath(path)
+            expanded = os.path.expanduser(raw)
+            if not isinstance(expanded, str):
+                expanded = os.fsdecode(expanded)
+            # expanduser leaves "~user" unchanged when the user is unknown; a
+            # literal relative directory would silently become a bogus cache.
+            if expanded.startswith("~"):
+                return
+            self.path = Path(expanded)
             if self.path.is_symlink():
+                self.path = None
+                return
+            exists = self.path.exists()
+            if exists and not self._preflight():
+                # Never touch a file that is not this cache's database: no chmod,
+                # no journal change, no checkpoint of someone else's WAL.
                 self.path = None
                 return
             self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             connection = sqlite3.connect(self.path, timeout=0.1)
             self._connection = connection
-            # Secure the cache and any existing sidecars before reading or writing
-            # usage data; SQLite creates WAL sidecars inheriting the main file's mode.
-            self._secure_files()
             connection.execute("PRAGMA busy_timeout=100")
+            if not self._secure_files():
+                self._disable()
+                return
             version = int(connection.execute("PRAGMA user_version").fetchone()[0])
             if version > CACHE_SCHEMA_VERSION:
                 self._disable()
@@ -138,10 +188,19 @@ class CodexRolloutCache:
             if version < CACHE_SCHEMA_VERSION and not self._initialize_schema(connection):
                 self._disable()
                 return
-            if not self._owns_database():
+            if _classify_schema(connection) is None:
                 self._disable()
                 return
-            self._secure_files()
+            # Connection-local: a reopened cache reverts to FULL without this.
+            connection.execute("PRAGMA synchronous = NORMAL")
+            if str(connection.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
+                try:
+                    connection.execute("PRAGMA journal_mode = WAL")
+                except sqlite3.Error:
+                    pass
+            if not self._secure_files():
+                self._disable()
+                return
             counts = self._counts()
             if counts is None:
                 self._disable()
@@ -151,41 +210,49 @@ class CodexRolloutCache:
         except (OSError, sqlite3.Error, ValueError):
             self._disable()
 
-    def _owns_database(self) -> bool:
-        """Check that this file is this cache's database before changing it."""
-        connection = self._connection
-        if connection is None:
+    def _preflight(self) -> bool:
+        """Inspect an existing file read-only before opening it for writing.
+
+        Uses immutable mode so SQLite neither creates -shm/-wal files nor
+        checkpoints someone else's WAL.
+        """
+        if self.path is None:
             return False
+        uri = f"file:{quote(str(self.path))}?mode=ro&immutable=1"
         try:
-            tables = {
-                row[0]
-                for row in connection.execute(
-                    "SELECT name FROM sqlite_master WHERE type = 'table' "
-                    "AND name NOT GLOB 'sqlite_*'"
-                ).fetchall()
-            }
+            connection = sqlite3.connect(uri, uri=True, timeout=0.1)
         except sqlite3.Error:
             return False
-        return not tables or tables == {_TABLE}
+        try:
+            connection.execute("PRAGMA busy_timeout=100")
+            return _classify_schema(connection) is not None
+        except sqlite3.Error:
+            return False
+        finally:
+            connection.close()
 
-    def _secure_files(self) -> None:
-        """Make the cache and its WAL sidecars private before persisting usage data."""
+    def _secure_files(self) -> bool:
+        """Make the cache and its sidecars private; False if that is impossible."""
         if self.path is None:
-            return
+            return False
         for suffix in ("", "-wal", "-shm"):
             candidate = Path(str(self.path) + suffix)
             try:
-                if candidate.exists():
-                    os.chmod(candidate, 0o600)
+                if not os.path.lexists(candidate):
+                    continue
+                if candidate.is_symlink() or not candidate.is_file():
+                    # A symlinked sidecar would chmod an unrelated target.
+                    return False
+                os.chmod(candidate, 0o600, follow_symlinks=False)
             except OSError:
-                continue
+                return False
+        return True
 
     def _initialize_schema(self, connection: sqlite3.Connection) -> bool:
-        """Create or migrate the cache schema in one bounded transaction.
+        """Create or migrate the cache schema, completing the repair before v2.
 
-        Returns False for unrelated databases or an incomplete migration. Each
-        step is guarded by its own check, so a migration killed part-way resumes
-        instead of restarting, and the table is never dropped on error.
+        A migration killed part-way keeps its committed batches and stays on v1,
+        so the next open resumes instead of restarting or undercounting.
         """
         try:
             connection.execute("BEGIN IMMEDIATE")
@@ -200,45 +267,36 @@ class CodexRolloutCache:
             if version == CACHE_SCHEMA_VERSION:
                 connection.rollback()
                 return True
-            tables = {
-                row[0]
-                for row in connection.execute(
-                    "SELECT name FROM sqlite_master WHERE type = 'table' "
-                    "AND name NOT GLOB 'sqlite_*'"
-                ).fetchall()
-            }
-            if tables - {_TABLE}:
-                # Not this cache's database: never modify it.
+            kind = _classify_schema(connection)
+            if kind is None:
                 connection.rollback()
                 return False
-            columns = {row[1] for row in connection.execute(f"PRAGMA table_info({_TABLE})").fetchall()}
-            if columns and "events_json" not in columns:
-                connection.rollback()
-                return False
-            if columns and "events_bytes" not in columns:
+            if kind == "legacy":
                 connection.execute(
                     f"ALTER TABLE {_TABLE} ADD COLUMN events_bytes INTEGER NOT NULL DEFAULT 0"
                 )
-            if columns:
-                # Repair a v1 (or half-migrated) cache: rows the migration has not
-                # sized yet are backfilled in bounded batches, so a killed migration
-                # still makes progress on retry instead of restarting.
-                repaired = 0
-                while repaired < 512:
-                    unrepaired = connection.execute(
-                        f"SELECT COUNT(*) FROM {_TABLE} WHERE events_bytes = 0 AND length(events_json) > 0"
-                    ).fetchone()[0]
-                    if not unrepaired:
+                connection.commit()
+                kind = "current"
+            if kind == "current":
+                # Repair rows the migration has not sized yet, in bounded batches
+                # that commit as they go.
+                while True:
+                    batch = connection.execute(
+                        f"SELECT path, length(events_json) FROM {_TABLE} "
+                        f"WHERE events_bytes = 0 AND length(events_json) > 0 LIMIT 128"
+                    ).fetchall()
+                    if not batch:
                         break
-                    connection.execute(
-                        f"UPDATE {_TABLE} SET events_bytes = length(events_json) "
-                        f"WHERE path IN (SELECT path FROM {_TABLE} "
-                        f"WHERE events_bytes = 0 AND length(events_json) > 0 LIMIT 128)"
+                    connection.executemany(
+                        f"UPDATE {_TABLE} SET events_bytes = ? WHERE path = ?",
+                        [(int(size or 0), path) for path, size in batch],
                     )
-                    repaired += 128
-                if repaired:
-                    # Persist progress so a kill later in this open still keeps it.
                     connection.commit()
+                connection.execute("BEGIN IMMEDIATE")
+                version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+                if version == CACHE_SCHEMA_VERSION:
+                    connection.rollback()
+                    return True
             connection.execute(
                 f"""
                 CREATE TABLE IF NOT EXISTS {_TABLE} (
@@ -266,14 +324,6 @@ class CodexRolloutCache:
             except sqlite3.Error:
                 pass
             return False
-        try:
-            # WAL lets a warm reader open and read while another instance writes.
-            connection.execute("PRAGMA journal_mode = WAL")
-            # The per-write fsync dominates a cold pass; a killed worker loses at
-            # most the last commit, which is the same window the cache already accepts.
-            connection.execute("PRAGMA synchronous = NORMAL")
-        except sqlite3.Error:
-            pass
         return True
 
     def __enter__(self) -> CodexRolloutCache:
@@ -473,16 +523,18 @@ class CodexRolloutCache:
         if not path:
             return []
         try:
-            # Keep the caller's path: resolving ".." lexically would follow a
-            # different file than the kernel does when a component is a symlink.
-            source_path = os.path.expanduser(os.fspath(path))
+            # Pass the path through unchanged: expanding "~" or resolving ".."
+            # would read a different file than the recorded path names.
+            source_path = os.fspath(path)
             if not isinstance(source_path, str):
                 source_path = os.fsdecode(source_path)
             if "\0" in source_path:
                 return []
         except (TypeError, ValueError):
             return []
-        cache_key = hashlib.sha256(os.fsencode(os.path.abspath(source_path))).hexdigest()
+        cache_key = hashlib.sha256(
+            os.fsencode(os.path.abspath(source_path) + "\0" + _TZ_CONTEXT)
+        ).hexdigest()
 
         connection = self._connection
         if connection is None:
