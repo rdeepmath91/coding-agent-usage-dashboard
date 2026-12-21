@@ -145,17 +145,12 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
         # plus a frame header upward is accepted.
         if size < 32 + 24:
             return False
-        # A frame's first field is its page number, which SQLite always writes
-        # as a real page of this database; a zero or impossible one means the
-        # file is not this database's WAL.
-        if len(head) >= 36:
-            page_number = int.from_bytes(head[32:36], "big")
-            try:
-                pages = max(1, -(-os.path.getsize(str(database)) // page_size))
-            except OSError:
-                pages = 1
-            if page_number < 1 or page_number > pages:
-                return False
+        # A frame's first field is its page number, which SQLite never writes
+        # as zero. There is deliberately no upper bound here: a WAL can hold
+        # pages beyond the current main-file length (SQLite spills into it
+        # before checkpointing), so the main file's size is not a limit.
+        if len(head) >= 36 and int.from_bytes(head[32:36], "big") == 0:
+            return False
         return True
     if suffix == "-journal":
         # A rollback journal starts with its magic, or with zeros when the
@@ -189,6 +184,23 @@ def _page_size_of(header: bytes) -> int:
     return 65536 if page_size == 1 else page_size
 
 
+def _bounded_copy(source: Path, destination: Path, budget: int) -> bool:
+    """Copy at most ``budget`` bytes, streaming so a growing file cannot exceed it."""
+    if budget <= 0:
+        return False
+    copied = 0
+    try:
+        with open(source, "rb") as reader, open(destination, "wb") as writer:
+            while True:
+                chunk = reader.read(min(1024 * 1024, budget - copied))
+                if not chunk:
+                    return True
+                writer.write(chunk)
+                copied += len(chunk)
+    except OSError:
+        return False
+
+
 def _signature(path: Path) -> tuple:
     """Identity of a database and its committed-state files.
 
@@ -197,15 +209,19 @@ def _signature(path: Path) -> tuple:
     about whether committed state changed.
     """
     parts: list[tuple] = []
-    for candidate in (path, Path(str(path) + "-wal"), Path(str(path) + "-journal")):
+    for index, candidate in enumerate((path, Path(str(path) + "-wal"), Path(str(path) + "-journal"))):
         try:
             stat = os.stat(candidate)
         except OSError:
             parts.append((str(candidate), None))
         else:
-            # ctime_ns is included because it cannot be restored by a process
-            # that replaces a file's contents while keeping size, inode and mtime.
-            parts.append((str(candidate), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+            if index == 0:
+                # The main database's own writes change its ctime, so only the
+                # sidecars (which this cache does not write outside a session)
+                # get a change identity that cannot be restored by a replacement.
+                parts.append((str(candidate), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns))
+            else:
+                parts.append((str(candidate), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
     return tuple(parts)
 
 
@@ -284,6 +300,19 @@ def _classify_copy(source: str, scratch: str) -> int:
     # trusted from the immutable view alone.
     immutable, _ = _readonly_classify(source, immutable=True)
     pending_journal = os.path.lexists(source + "-journal")
+    if immutable == 1 and pending_journal:
+        # A PERSIST-mode journal is a legitimate part of a cache that keeps its
+        # header between transactions, and a read-only open would not change
+        # it. Only an owned database gets that benefit of the doubt: for
+        # anything else the journal may be hot, and it is never trusted from
+        # the immutable view alone.
+        try:
+            journal_head = Path(source + "-journal").read_bytes()[:8]
+        except OSError:
+            journal_head = b""
+        zero_header = len(journal_head) == 8 and journal_head == b"\x00" * 8
+        if zero_header and _readonly_is_owned(source):
+            return immutable
     if immutable == 1 and not pending_journal:
         return immutable
     if not (os.path.lexists(source + "-wal") or pending_journal):
@@ -315,6 +344,24 @@ def _preflight_child_main(source: str) -> int:
     if result == 1:
         return 0  # exit 0 means "owned"
     return result if result in (_CHILD_FUTURE_EXIT, _CHILD_RECOVERY_EXIT) else 1
+
+
+def _readonly_is_owned(source: str) -> bool:
+    """Read-only proof that this is the current cache without any side effect.
+
+    Used to decide whether a PERSIST journal is a legitimate part of an owned
+    cache. An immutable read creates nothing and sees the main file alone.
+    """
+    try:
+        connection = sqlite3.connect(f"file:{quote(source)}?immutable=1", uri=True, timeout=0.1)
+    except sqlite3.Error:
+        return False
+    try:
+        return int(connection.execute("PRAGMA user_version").fetchone()[0]) <= CACHE_SCHEMA_VERSION and _classify_schema(connection) == "current"
+    except (sqlite3.Error, ValueError):
+        return False
+    finally:
+        connection.close()
 
 
 def _scratch_marker() -> str:
@@ -683,6 +730,16 @@ class CodexRolloutCache:
                     return
             exists = self.path.exists()
             signature_at_preflight: tuple = ()
+            if exists and os.path.getsize(self.path) == 0:
+                # An empty main file beside a nonempty WAL is ambiguous: the WAL
+                # may hold an unrelated database, and any SQLite open would
+                # recover it into the empty file (or delete it). Treat it like a
+                # missing main file.
+                for suffix in ("-wal", "-shm", "-journal"):
+                    sidecar = str(self.path) + suffix
+                    if os.path.lexists(sidecar) and os.path.getsize(sidecar) > 0:
+                        self.path = None
+                        return
             if not exists:
                 # Pre-existing sidecars next to a missing main file belong to
                 # something else: opening SQLite here would overwrite or delete
@@ -851,6 +908,7 @@ class CodexRolloutCache:
         if self.path is None:
             return None
         try:
+            signature = _signature(self.path)
             main_size = os.path.getsize(self.path)
             sidecar_sizes = [
                 os.path.getsize(str(self.path) + suffix)
@@ -869,14 +927,25 @@ class CodexRolloutCache:
         try:
             Path(scratch, _scratch_marker()).touch()
             copy = Path(scratch, "recover.sqlite3")
-            shutil.copyfile(self.path, copy)
+            # Copies are streamed with one shared byte allowance, so a file that
+            # grows while being copied still cannot exceed the budget.
+            remaining = _RECOVERY_COPY_LIMIT_BYTES - main_size - sum(sidecar_sizes)
+            if not _bounded_copy(self.path, copy, remaining):
+                return None
+            copied = main_size
             for suffix in ("-wal", "-journal"):
                 sidecar = str(self.path) + suffix
                 if os.path.lexists(sidecar):
                     # Only regular files: a symlinked sidecar would copy its target.
                     if os.path.islink(sidecar) or not os.path.isfile(sidecar):
                         return None
-                    shutil.copyfile(sidecar, str(copy) + suffix)
+                    if not _bounded_copy(Path(sidecar), Path(str(copy) + suffix), _RECOVERY_COPY_LIMIT_BYTES - copied):
+                        return None
+                    copied += os.path.getsize(str(copy) + suffix)
+            # The identity captured before copying must still hold: if the files
+            # were replaced meanwhile, this verdict describes something else.
+            if _signature(self.path) != signature:
+                return None
             connection = sqlite3.connect(copy, timeout=0.1)
             try:
                 # The recovered copy must itself be a current cache: recovering
