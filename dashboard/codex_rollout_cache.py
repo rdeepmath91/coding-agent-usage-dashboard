@@ -84,6 +84,9 @@ _WAL_INDEX_VERSION = 3007000
 _ROLLBACK_JOURNAL_MAGIC = b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7"
 _CHILD_FUTURE_EXIT = 3
 _CHILD_RECOVERY_EXIT = 4
+# SQLite extended result codes for "a hot journal must be rolled back first".
+_SQLITE_READONLY_ROLLBACK = 776
+_SQLITE_BUSY_RECOVERY = 261
 # The child is started with an absolute path to this file and inserts the package
 # root itself, so it works when the dashboard runs outside the repository.
 _CHILD_BOOTSTRAP = (
@@ -123,14 +126,17 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
         if len(head) < 32 or int.from_bytes(head[0:4], "big") not in _WAL_MAGICS:
             return False
         page_size = int.from_bytes(head[8:12], "big")
-        if page_size < 512 or page_size > 65536:
+        if page_size < 512 or page_size > 65536 or page_size & (page_size - 1):
+            return False
+        # A non-zero format version must be one SQLite actually writes.
+        if int.from_bytes(head[4:8], "big") not in (0, _WAL_INDEX_VERSION):
             return False
         # The header is 32 bytes and each frame is 24 bytes plus one page. An
         # interrupted writer can leave a partial trailing frame, which SQLite
-        # itself ignores on recovery, so only a plausible remainder is required
-        # rather than an exact multiple.
+        # itself ignores on recovery, so a complete frame plus a partial one is
+        # accepted rather than requiring an exact multiple.
         remainder = (size - 32) % (24 + page_size)
-        return remainder < 24 + page_size
+        return size >= 32 and (remainder == 0 or remainder > 24 or (size - 32) // (24 + page_size) > 0)
     if suffix == "-journal":
         # A rollback journal starts with its magic, or with zeros when the
         # header is written lazily (PERSIST mode, interrupted initialization).
@@ -174,7 +180,9 @@ def _signature(path: Path) -> tuple:
         except OSError:
             parts.append((str(candidate), None))
         else:
-            parts.append((str(candidate), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns))
+            # ctime_ns is included because it cannot be restored by a process
+            # that replaces a file's contents while keeping size, inode and mtime.
+            parts.append((str(candidate), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
     return tuple(parts)
 
 
@@ -220,7 +228,12 @@ def _readonly_classify(source: str, immutable: bool) -> tuple[int, bool]:
         return (1 if _classify_schema(connection) is not None else 0), False
     except sqlite3.OperationalError as error:
         # A hot rollback journal can only be rolled back by a read-write open.
-        return 0, "READONLY_ROLLBACK" in str(error).upper() or "recovery" in str(error).lower()
+        # The message text is not stable across versions, so use SQLite's own
+        # extended error code when it is available.
+        code = getattr(error, "sqlite_errorcode", None)
+        name = str(getattr(error, "sqlite_errorname", "") or "")
+        needs_recovery = code in (_SQLITE_READONLY_ROLLBACK, _SQLITE_BUSY_RECOVERY) or "ROLLBACK" in name or "RECOVERY" in name
+        return 0, needs_recovery
     except (sqlite3.Error, ValueError):
         return 0, False
     finally:
@@ -239,13 +252,20 @@ def _classify_copy(source: str, scratch: str) -> int:
     # Sidecars belonging to something else must be refused before anything
     # opens the database: even a read-only SQLite open can overwrite an
     # unrelated -shm/-wal and delete a -journal.
-    journal_hot = os.path.lexists(source + "-journal") and _sidecar_belongs_to(Path(source), "-journal")
     for suffix in ("-wal", "-shm", "-journal"):
         if os.path.lexists(source + suffix) and not _sidecar_belongs_to(Path(source), suffix):
             return 0
-    immutable, needs_recovery = _readonly_classify(source, immutable=True)
-    if immutable == 1 and not journal_hot:
+    # An immutable read ignores any WAL or journal and creates no sidecar
+    # files, so a cleanly closed database is classified without SQLite
+    # touching anything.
+    immutable, _ = _readonly_classify(source, immutable=True)
+    if immutable == 1:
         return immutable
+    if not (os.path.lexists(source + "-wal") or os.path.lexists(source + "-journal")):
+        # Nothing pending: the immutable view was the whole truth.
+        return immutable
+    # A pending WAL or journal needs the normal read-only view, which sees
+    # committed WAL content (but never recovers anything).
     live, needs_recovery = _readonly_classify(source, immutable=False)
     if live == 1:
         return live
@@ -466,6 +486,10 @@ def _classify_schema(connection: sqlite3.Connection) -> str | None:
     else and must not be modified.
     """
     try:
+        # A schema version newer than this code understands belongs to a newer
+        # application, whatever its tables look like: never classify it as ours.
+        if int(connection.execute("PRAGMA user_version").fetchone()[0]) > CACHE_SCHEMA_VERSION:
+            return None
         # A database tagged with an application id is not ours whatever its tables.
         application_id = int(connection.execute("PRAGMA application_id").fetchone()[0])
         if application_id not in (0,):
@@ -723,21 +747,19 @@ class CodexRolloutCache:
                 # A future schema is someone else's file: refuse before any chmod.
                 self._disable()
                 return
-            if not self._secure_files():
-                self._disable()
-                return
             version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-            if version > CACHE_SCHEMA_VERSION:
-                self._disable()
-                return
-            # Ownership is settled: this is our database, so no concurrent
-            # future-version commit can be recovered into it now. Release the
-            # reader (keeping it longer would block checkpoints and grow the WAL).
-            self._release_guard()
+            # The guard stays held through the migration: it is what keeps a
+            # concurrent commit from being checkpointed into the main file
+            # while this connection is still writing. It is released once the
+            # cache is fully initialized (or refused).
             if version < CACHE_SCHEMA_VERSION and not self._initialize_schema(connection):
                 self._disable()
                 return
             if _classify_schema(connection) is None:
+                self._disable()
+                return
+            # Everything is verified: only now change permissions.
+            if not self._secure_files():
                 self._disable()
                 return
             # Connection-local: a reopened cache reverts to FULL without this.
@@ -750,6 +772,7 @@ class CodexRolloutCache:
             if not self._secure_files():
                 self._disable()
                 return
+            self._release_guard()
             # Read the version before the counts: a commit in between then only
             # makes the counts newer than the version, never stale-but-current.
             self._data_version_seen = self._data_version()
@@ -831,7 +854,9 @@ class CodexRolloutCache:
                     sidecars.append((suffix, sidecar_stat.st_size, sidecar_stat.st_mtime_ns, sidecar_stat.st_ino))
             # Sidecar state is part of the memo key: a WAL that grows or is
             # replaced changes what the committed state contains, and a journal
-            # appearing means a recovery may be pending.
+            # appearing means a recovery may be pending. (ctime is deliberately
+            # excluded: the cache's own writes change it, so it would defeat
+            # the memo on every run.)
             memo_key = (
                 str(self.path),
                 stat.st_dev,
@@ -945,6 +970,12 @@ class CodexRolloutCache:
                     # Fully repaired by an earlier, interrupted run.
                     connection.rollback()
                     return True
+                # Inside the write lock, re-check that this is still exactly the
+                # database we were migrating: a concurrent writer may have
+                # upgraded it to a newer version or replaced its schema.
+                if version > CACHE_SCHEMA_VERSION or _classify_schema(connection) is None:
+                    connection.rollback()
+                    return False
             connection.execute(
                 f"""
                 CREATE TABLE IF NOT EXISTS {_TABLE} (
