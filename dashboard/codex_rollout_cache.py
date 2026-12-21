@@ -174,21 +174,40 @@ def _cleared_records_ok(sidecar: Path, database: Path) -> bool:
             # Whether the whole file was seen: a bounded read of a huge journal
             # still validates the records it did read.
             complete = not handle.read(1)
-        start = 0
-        while start < len(data) and data[start] == 0:
-            start += 1
-        if start < 28:
+        first_nonzero = 0
+        while first_nonzero < len(data) and data[first_nonzero] == 0:
+            first_nonzero += 1
+        if first_nonzero < 28:
             # No records behind the header.
             return True
-        if start % 512 or start + 4 > len(data):
-            return False
         candidates = [db_page_size] + [size for size in _SECTOR_SIZES if size >= 512 and size != db_page_size]
-        for page_size in candidates:
-            if _records_plausible(data, start, page_size + 8, db_pages, complete):
-                return True
+        # A record's page number can itself begin with zero bytes (page 1 is
+        # 00 00 00 01), so the record may start before the first nonzero byte:
+        # every sector boundary at or before it is tried.
+        start = first_nonzero - first_nonzero % 512
+        while start < first_nonzero + 512:
+            for page_size in candidates:
+                if _records_plausible(data, start, page_size + 8, db_pages, complete):
+                    return True
+            start += 512
         return False
     except FileNotFoundError:
         return False
+
+
+def _shm_header_ok(path: Path) -> bool:
+    """Whether a -shm file looks like a wal-index rather than an unrelated file.
+
+    The header's first integer is the wal-index version (or zero for a file
+    SQLite zeroed or never finished): a SQLite database, text or other content
+    is refused. An I/O error is not a verdict, so it propagates.
+    """
+    with open(path, "rb") as handle:
+        head = handle.read(96)
+    if len(head) < 4:
+        return True
+    version = int.from_bytes(head[0:4], sys.byteorder)
+    return version == 0 or _WAL_INDEX_VERSION == version
 
 
 def _records_plausible(data: bytes, start: int, stride: int, db_pages: int, complete: bool) -> bool:
@@ -494,8 +513,10 @@ def _signature(path: Path) -> tuple:
     for index, candidate in enumerate((path, Path(str(path) + "-wal"), Path(str(path) + "-journal"))):
         try:
             stat = os.stat(candidate)
-        except OSError:
+        except FileNotFoundError:
             parts.append((str(candidate), None))
+        # Any other stat error propagates: it is not absence, and recording it
+        # as one would let an unreadable sidecar pass as unchanged.
         else:
             # ctime is included for every file, including the main database: it
             # is the one identity a replacement cannot restore, and this cache's
@@ -1151,6 +1172,10 @@ class CodexRolloutCache:
                         # SQLite would overwrite: never ours.
                         or shm_info.st_nlink > 1
                         or _aliases(Path(shm), reservation)
+                        # A -shm that exists here must be a real wal-index (or
+                        # the empty/partial leftover SQLite recreates), not an
+                        # unrelated file that merely appeared at this path.
+                        or not _shm_header_ok(Path(shm))
                     ):
                         self.path = None
                         return
@@ -1239,7 +1264,11 @@ class CodexRolloutCache:
             # This is also what decides whether the projected-total scan below
             # is needed: it is index-backed, while the projection scans every
             # payload, so on a healthy warm open it must not run.
-            pending = _pending_backfill_count(connection)
+            pending = _pending_backfill_count(connection) if kind == "current" else 0
+            if kind == "current" and pending is None:
+                # An indeterminate count cannot prove the cache is healthy.
+                self._disable()
+                return
             if kind == "current" and version == CACHE_SCHEMA_VERSION and pending != 0:
                 self._disable()
                 return
@@ -1298,10 +1327,13 @@ class CodexRolloutCache:
                 self._data_version_seen = int(connection.execute("PRAGMA data_version").fetchone()[0])
                 counts = self._counts_strict()
             except sqlite3.Error:
-                try:
-                    connection.execute("PRAGMA journal_mode = DELETE")
-                except sqlite3.Error:
-                    pass
+                if mode_before != "wal":
+                    # Only undo a switch this initialization made: an
+                    # already-WAL database keeps its mode on a read failure.
+                    try:
+                        connection.execute("PRAGMA journal_mode = DELETE")
+                    except sqlite3.Error:
+                        pass
                 self._disable()
                 return
             if counts is None:
@@ -1444,6 +1476,10 @@ class CodexRolloutCache:
                 # or a foreign schema): a stale journal must never authorize
                 # replacing one, whatever schema the journal would restore.
                 main_version, main_kind = _readonly_identity(str(self.path))
+                if main_kind is None:
+                    # An indeterminate read is not a verdict about ownership:
+                    # returning without a decision keeps it out of the memo.
+                    return None, ()
                 owned = owned and main_version <= CACHE_SCHEMA_VERSION and main_kind in ("empty", "legacy", "current")
                 if owned and kind == "current":
                     # Its own size metadata must be valid too, or the live
@@ -1467,10 +1503,12 @@ class CodexRolloutCache:
                             metadata = None
                         else:
                             pending = _pending_backfill_count(connection) if version == CACHE_SCHEMA_VERSION else 0
-                            owned = (
-                                0 <= int(projected or 0) <= _SQLITE_INT_MAX
-                                and pending == 0
-                            )
+                            if pending is None:
+                                # An indeterminate count is not a verdict.
+                                owned = False
+                                metadata = None
+                            else:
+                                owned = 0 <= int(projected or 0) <= _SQLITE_INT_MAX and pending == 0
             finally:
                 connection.close()
             if not owned and metadata is not None:
