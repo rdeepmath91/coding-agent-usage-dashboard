@@ -298,23 +298,29 @@ class CodexRolloutCache:
             self._disable()
             return self._parse_safely(source_path, parser)
 
-        if (
-            cached is not None
-            and tuple(cached[:5]) == signature
-            and time.time_ns() - int(cached[6]) < CACHE_ENTRY_TTL_SECONDS * 1_000_000_000
-        ):
+        if cached is not None and tuple(cached[:5]) == signature:
             try:
-                events = json.loads(cached[5])
-            except (TypeError, ValueError, RecursionError):
+                cached_at = int(cached[6])
+            except (TypeError, ValueError, OverflowError):
+                cached_at = None
+            if cached_at is None or not 0 <= cached_at:
                 self._delete(cache_key)
-            else:
-                if _is_cached_events(events):
-                    return events
-                self._delete(cache_key)
+            elif time.time_ns() - cached_at < CACHE_ENTRY_TTL_SECONDS * 1_000_000_000:
+                try:
+                    events = json.loads(cached[5])
+                except (TypeError, ValueError, RecursionError):
+                    self._delete(cache_key)
+                else:
+                    if _is_cached_events(events):
+                        return events
+                    self._delete(cache_key)
 
         # A parse can be long (minutes for giant rollouts) and the worker can be
         # killed mid-parse, so make completed work durable before starting it.
-        self._maybe_commit(force=True)
+        # Recount first: concurrent instances may have pushed the cache past its
+        # limits, and a forced commit must not bypass pruning.
+        self._prune_if_needed(force=True)
+        self._commit_pending()
         try:
             events = parser(source_path)
         except OSError:

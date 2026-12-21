@@ -2036,6 +2036,62 @@ class DashboardApiTests(unittest.TestCase):
         self.assertEqual(result, fresh_events)
         self.assertEqual(parser_calls, [str(rollout_path)])
 
+    def test_codex_rollout_cache_reparses_entries_with_malformed_expiry(self):
+        cache_path = Path(self.tmpdir.name) / "malformed-expiry.sqlite3"
+        rollout_path = Path(self.tmpdir.name) / "malformed-expiry.jsonl"
+        rollout_path.write_text("fixture", encoding="utf-8")
+        events = [{"timestamp_ms": 200, "total": {"raw_input_tokens": 5, "output_tokens": None, "cache_read_tokens": None}, "delta": None, "response_id": None, "kind": "task_complete"}]
+
+        with dashboard_codex_rollout_cache.CodexRolloutCache(cache_path) as cache:
+            cache.get_or_parse(rollout_path, lambda _path: events)
+        conn = sqlite3.connect(cache_path)
+        try:
+            conn.execute("UPDATE rollout_usage SET parsed_at_ns = 'bad'")
+            conn.commit()
+        finally:
+            conn.close()
+
+        parser_calls = []
+        with dashboard_codex_rollout_cache.CodexRolloutCache(cache_path) as cache:
+            result = cache.get_or_parse(rollout_path, lambda path: parser_calls.append(path) or events)
+        self.assertEqual(result, events)
+        self.assertEqual(parser_calls, [str(rollout_path)])
+
+    def test_codex_rollout_cache_prunes_concurrent_instances_before_commit(self):
+        cache_path = Path(self.tmpdir.name) / "concurrent-prune.sqlite3"
+        rollout_paths = [Path(self.tmpdir.name) / f"concurrent-prune-{index}.jsonl" for index in range(2)]
+        for path in rollout_paths:
+            path.write_text("fixture", encoding="utf-8")
+
+        def events_for(value):
+            return [{"timestamp_ms": value + 1, "total": {"raw_input_tokens": value, "output_tokens": None, "cache_read_tokens": None}, "delta": None, "response_id": None, "kind": "fixture"}]
+
+        def killed_parser(_path):
+            raise KeyboardInterrupt
+
+        with mock.patch.object(dashboard_codex_rollout_cache, "MAX_CACHE_ENTRIES", 1):
+            first_cache = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
+            second_cache = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
+            try:
+                # Each instance stores and commits its own entry before the other
+                # enters a long parse, so the forced pre-parse commit must recount.
+                first_cache.get_or_parse(rollout_paths[0], lambda _path: events_for(1))
+                with self.assertRaises(KeyboardInterrupt):
+                    first_cache.get_or_parse(rollout_paths[1], killed_parser)
+                second_cache.get_or_parse(rollout_paths[1], lambda _path: events_for(2))
+                with self.assertRaises(KeyboardInterrupt):
+                    second_cache.get_or_parse(rollout_paths[0], killed_parser)
+
+                conn = sqlite3.connect(cache_path)
+                try:
+                    committed = conn.execute("SELECT COUNT(*) FROM rollout_usage").fetchone()[0]
+                finally:
+                    conn.close()
+                self.assertEqual(committed, 1)
+            finally:
+                first_cache.close()
+                second_cache.close()
+
     def test_codex_rollout_cache_failure_falls_back_to_parser(self):
         cache_path = Path(self.tmpdir.name) / "cache-path-is-a-directory"
         cache_path.mkdir()
