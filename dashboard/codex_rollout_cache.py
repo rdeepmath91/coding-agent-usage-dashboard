@@ -88,6 +88,8 @@ _CHILD_FUTURE_EXIT = 3
 _CHILD_RECOVERY_EXIT = 4
 # A hot-journal check copies the database; refuse anything implausibly large.
 _RECOVERY_COPY_LIMIT_BYTES = 256 * 1024 * 1024
+# SQLite integers are signed 64-bit: an aggregate beyond this overflows.
+_SQLITE_INT_MAX = 2**63 - 1
 # SQLite extended result codes for "a hot journal must be rolled back first".
 _SQLITE_READONLY_ROLLBACK = 776
 _SQLITE_BUSY_RECOVERY = 261
@@ -155,10 +157,24 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
             return False
         return True
     if suffix == "-journal":
-        # A rollback journal either starts with its magic, or is a zeroed
-        # header left by PERSIST mode. A zero header must be zero throughout:
-        # a few zero bytes followed by arbitrary data is not a cleared journal.
-        return head[:8] == _ROLLBACK_JOURNAL_MAGIC or head == b"\x00" * len(head)
+        if head[:8] == _ROLLBACK_JOURNAL_MAGIC:
+            return True
+        # PERSIST mode keeps the file and clears its header instead of deleting
+        # it. An interrupted transaction can leave that header partially
+        # written: the first fields zero, then the nonce, database size, sector
+        # size and page size. So a zeroed prefix is accepted only when what
+        # follows is a plausible header, never for arbitrary data.
+        if len(head) < 28 or head[:12] != b"\x00" * 12:
+            return False
+        sector_size = int.from_bytes(head[20:24], "big")
+        page_size = int.from_bytes(head[24:28], "big")
+        return (
+            512 <= sector_size <= 65536
+            and sector_size % 512 == 0
+            and 512 <= page_size <= 65536
+            and page_size % 512 == 0
+            and page_size & (page_size - 1) == 0
+        )
     # -shm: a full wal-index. Its header integers are in native byte order,
     # so the byte order is taken from iVersion and then applied to szPage too
     # (offset 14); SQLite encodes a 65536-byte page as 1, and zero is a valid
@@ -188,18 +204,24 @@ def _page_size_of(header: bytes) -> int:
 
 
 def _size_metadata_valid(connection: sqlite3.Connection) -> bool:
-    """Whether every stored events_bytes is a non-negative integer.
+    """Whether stored events_bytes values form a usable total.
 
-    SUM alone accepts text like 'bad' or a negative number as a valid total, so
-    the type and sign are checked explicitly wherever size metadata is trusted.
+    SUM alone accepts text like 'bad' or a negative number as a valid total, and
+    an aggregate that overflows a 64-bit integer raises only when summed, so the
+    total is computed here with the same expression the counts use. Every place
+    that trusts size metadata checks this before mutating anything.
     """
     try:
         row = connection.execute(
-            f"SELECT COALESCE(SUM(typeof(events_bytes) != 'integer' OR events_bytes < 0), 0) FROM {_TABLE}"
+            f"SELECT COUNT(*), COALESCE(SUM(events_bytes), 0), "
+            f"COALESCE(SUM(typeof(events_bytes) != 'integer' OR events_bytes < 0), 0) "
+            f"FROM {_TABLE}"
         ).fetchone()
     except sqlite3.Error:
         return False
-    return int(row[0] or 0) == 0
+    if int(row[2] or 0):
+        return False
+    return 0 <= int(row[1] or 0) <= _SQLITE_INT_MAX
 
 
 def _bounded_copy(source: Path, destination: Path, budget: int) -> int | None:
@@ -241,13 +263,10 @@ def _signature(path: Path) -> tuple:
         except OSError:
             parts.append((str(candidate), None))
         else:
-            if index == 0:
-                # The main database's own writes change its ctime, so only the
-                # sidecars (which this cache does not write outside a session)
-                # get a change identity that cannot be restored by a replacement.
-                parts.append((str(candidate), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns))
-            else:
-                parts.append((str(candidate), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+            # ctime is included for every file, including the main database: it
+            # is the one identity a replacement cannot restore, and this cache's
+            # own writes already change the signature it compares against.
+            parts.append((str(candidate), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
     return tuple(parts)
 
 
@@ -326,11 +345,6 @@ def _classify_copy(source: str, scratch: str) -> int:
     # trusted from the immutable view alone.
     immutable, _ = _readonly_classify(source, immutable=True)
     pending_journal = os.path.lexists(source + "-journal")
-    if pending_journal and _RECOVERY_MEMO.get(_signature(Path(source))) is False:
-        # Already proven unrecoverable for exactly this file state. Checked
-        # before any live open, because a read-only open can still refresh the
-        # journal's ctime and defeat the memo.
-        return 0
     if immutable == 1 and pending_journal:
         # A PERSIST-mode journal is a legitimate part of a cache that keeps its
         # header between transactions, and a read-only open would not change
@@ -735,6 +749,7 @@ class CodexRolloutCache:
         self._event_bytes = 0
         self._data_version_seen: int | None = None
         self._open_guard: sqlite3.Connection | None = None
+        self._memo_file: Path | None = None
         self.path: Path | None = None
         if not path:
             return
@@ -749,6 +764,11 @@ class CodexRolloutCache:
             if expanded.startswith("~"):
                 return
             self.path = Path(expanded)
+            # Refusals are remembered beside the cache, on disk: the dashboard
+            # loads each range in a fresh worker process, so an in-memory memo
+            # would never be shared and a large rejected journal would be
+            # copied again for every range.
+            self._memo_file = Path(str(self.path) + ".refused")
             if self.path.is_symlink():
                 self.path = None
                 return
@@ -825,21 +845,29 @@ class CodexRolloutCache:
                 before = {entry[0]: entry for entry in signature_at_preflight}
                 after = {entry[0]: entry for entry in _signature(self.path)}
                 # Only present entries are compared (an absent file is recorded as
-                # (path, None)): the read-only probe may create an empty -wal and
-                # a -shm beside a database that had neither, and those are
-                # transient SQLite artifacts, not committed state.
-                for key in list(before):
-                    if before[key][1] is None and after.get(key, (None, None))[1] is None:
-                        del before[key]
-                        after.pop(key, None)
-                for key, value in after.items():
-                    if key in before:
-                        continue
-                    if not (key.endswith("-shm") or (key.endswith("-wal") and value[3] == 0)):
-                        self.path = None
-                        return
-                    before[key] = value
-                if before != after:
+                # (path, None)), and only on the side that has the file: the
+                # read-only probe may create an empty -wal and a -shm beside a
+                # database that had neither, and those are transient SQLite
+                # artifacts, not committed state. A committed WAL that shrank to
+                # nothing is still a change, so the before-side value wins.
+                allowed_new = {"-wal": lambda value: value[3] == 0, "-shm": lambda value: True}
+                merged: dict[str, tuple] = {}
+                for key in set(before) | set(after):
+                    old = before.get(key)
+                    new = after.get(key)
+                    old_present = old is not None and old[1] is not None
+                    new_present = new is not None and new[1] is not None
+                    if old_present and new_present:
+                        merged[key] = new
+                    elif old_present:
+                        merged[key] = old
+                    elif new_present:
+                        allowed = allowed_new.get(key[len(str(self.path)):])
+                        if allowed is None or not allowed(new):
+                            self.path = None
+                            return
+                        merged[key] = new
+                if merged != {key: value for key, value in after.items() if value[1] is not None}:
                     self.path = None
                     return
                 # One read-only connection does double duty: its read makes it a
@@ -935,6 +963,30 @@ class CodexRolloutCache:
         except OSError:
             return False
 
+    def _memo_negative(self, signature: tuple) -> bool:
+        """Whether this exact file state was already proven unrecoverable."""
+        if _RECOVERY_MEMO.get(signature) is False:
+            return True
+        if self._memo_file is None:
+            return False
+        try:
+            stored = self._memo_file.read_text(encoding="ascii").strip()
+        except OSError:
+            return False
+        if stored != repr(signature):
+            return False
+        _RECOVERY_MEMO[signature] = False
+        return True
+
+    def _remember_negative(self, signature: tuple) -> None:
+        _RECOVERY_MEMO[signature] = False
+        if self._memo_file is None:
+            return
+        try:
+            self._memo_file.write_text(repr(signature), encoding="ascii")
+        except OSError:
+            pass
+
     def _preflight(self) -> str:
         """Decide ownership from the committed state without touching the original.
 
@@ -955,7 +1007,7 @@ class CodexRolloutCache:
             # state is checked here, in the parent, before spawning the probe:
             # the probe's live read-only open can refresh the journal's ctime,
             # which would otherwise defeat the memo on every attempt.
-            if os.path.lexists(str(self.path) + "-journal") and _RECOVERY_MEMO.get(_signature(self.path)) is False:
+            if os.path.lexists(str(self.path) + "-journal") and self._memo_negative(_signature(self.path)):
                 return "recoverable"
         except OSError:
             pass
@@ -987,11 +1039,11 @@ class CodexRolloutCache:
         if main_size + sum(sidecar_sizes) > _RECOVERY_COPY_LIMIT_BYTES:
             # Implausibly large for this small cache: refuse instead of copying
             # it again on every open.
-            _RECOVERY_MEMO[signature] = False
+            self._remember_negative(signature)
             return None, ()
         # A definitive refusal for this exact file state is remembered: without
         # it, every open would copy the same large journal again.
-        if _RECOVERY_MEMO.get(signature) is False:
+        if self._memo_negative(signature):
             return None, ()
         scratch = tempfile.mkdtemp(prefix=_PREFLIGHT_PREFIX)
         try:
@@ -1036,7 +1088,7 @@ class CodexRolloutCache:
                 connection.close()
             if not owned:
                 # Definitive for this file state, unlike an I/O failure.
-                _RECOVERY_MEMO[signature] = False
+                self._remember_negative(signature)
             return owned, signature
         except (OSError, sqlite3.Error, ValueError):
             return None, ()
@@ -1111,7 +1163,7 @@ class CodexRolloutCache:
         """Make the cache and its sidecars private; False if that is impossible."""
         if self.path is None:
             return False
-        for suffix in ("", "-wal", "-shm", "-journal"):
+        for suffix in ("", "-wal", "-shm", "-journal", ".refused"):
             candidate = Path(str(self.path) + suffix)
             try:
                 if not os.path.lexists(candidate):
@@ -1119,7 +1171,10 @@ class CodexRolloutCache:
                 if candidate.is_symlink() or not candidate.is_file():
                     # A symlinked sidecar would chmod an unrelated target.
                     return False
-                os.chmod(candidate, 0o600, follow_symlinks=False)
+                # Only when needed: a chmod changes ctime, which is part of the
+                # identity a concurrent opener compares against.
+                if stat_module.S_IMODE(os.lstat(candidate).st_mode) != 0o600:
+                    os.chmod(candidate, 0o600, follow_symlinks=False)
             except OSError:
                 return False
         return True
