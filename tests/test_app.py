@@ -2280,17 +2280,24 @@ class DashboardApiTests(unittest.TestCase):
         try:
             conn.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, tokens_used INTEGER)")
             conn.execute("INSERT INTO threads VALUES ('t', 42)")
+            conn.execute("CREATE TABLE sqliteData (id INTEGER PRIMARY KEY, tokens_used INTEGER)")
             conn.commit()
         finally:
             conn.close()
+        os.chmod(cache_path, 0o640)
 
         cache = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
         self.assertIsNone(cache._connection)
         cache.close()
+        # Tightening the mode is allowed even when the file is refused.
+        self.assertEqual(oct(cache_path.stat().st_mode & 0o777), oct(0o600))
         conn = sqlite3.connect(cache_path)
         try:
             self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 0)
-            self.assertEqual(conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall(), [("threads",)])
+            self.assertEqual(
+                conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall(),
+                [("sqliteData",), ("threads",)],
+            )
             self.assertEqual(conn.execute("SELECT tokens_used FROM threads").fetchone()[0], 42)
         finally:
             conn.close()
@@ -2344,6 +2351,58 @@ class DashboardApiTests(unittest.TestCase):
                     self.assertEqual(counts[0], conn.execute("SELECT COUNT(*) FROM rollout_usage").fetchone()[0])
                 finally:
                     conn.close()
+
+    def test_codex_rollout_cache_invalid_override_falls_back(self):
+        rollout_path = Path(self.tmpdir.name) / "invalid-override.jsonl"
+        rollout_path.write_text("fixture", encoding="utf-8")
+        events = [{"timestamp_ms": 9, "total": {"raw_input_tokens": 5, "output_tokens": None, "cache_read_tokens": None}, "delta": None, "response_id": None, "kind": "fixture"}]
+        for bad_path in ("~no_such_user_codex_cache_3452/m.db", "/dev/null/cache.sqlite3"):
+            cache = dashboard_codex_rollout_cache.CodexRolloutCache(bad_path)
+            try:
+                parser_calls = []
+                self.assertEqual(cache.get_or_parse(rollout_path, lambda p: parser_calls.append(p) or events), events)
+                self.assertEqual(parser_calls, [str(rollout_path)])
+            finally:
+                cache.close()
+
+    def test_codex_rollout_cache_follows_symlinked_parent(self):
+        base = Path(self.tmpdir.name) / "symlink-root"
+        (base / "rollouts").mkdir(parents=True)
+        (base / "other" / "sub").mkdir(parents=True)
+        link_target = (base / "rollouts" / "thread-0000.jsonl")
+        link_target.write_text("via rollouts", encoding="utf-8")
+        (base / "other" / "thread-0000.jsonl").write_text("via other", encoding="utf-8")
+        (base / "rollouts" / "link").symlink_to(base / "other" / "sub")
+        requested = str(base / "rollouts" / "link" / ".." / "thread-0000.jsonl")
+
+        seen = []
+        cache = dashboard_codex_rollout_cache.CodexRolloutCache(Path(self.tmpdir.name) / "symlink.sqlite3")
+        try:
+            cache.get_or_parse(requested, lambda path: seen.append(Path(path).read_text(encoding="utf-8")) or [])
+        finally:
+            cache.close()
+        # The kernel resolves link/.. to other/, so "via other" is the correct file.
+        self.assertEqual(seen, ["via other"])
+
+    def test_codex_rollout_cache_sidecars_are_private(self):
+        cache_path = Path(self.tmpdir.name) / "sidecar-perms.sqlite3"
+        events = [{"timestamp_ms": 5, "total": {"raw_input_tokens": 5, "output_tokens": None, "cache_read_tokens": None}, "delta": None, "response_id": "secret-id", "kind": "fixture"}]
+        rollout_path = Path(self.tmpdir.name) / "sidecar.jsonl"
+        rollout_path.write_text("fixture", encoding="utf-8")
+        with dashboard_codex_rollout_cache.CodexRolloutCache(cache_path) as cache:
+            cache.get_or_parse(rollout_path, lambda _path: events)
+        os.chmod(cache_path, 0o644)
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(str(cache_path) + suffix)
+            if sidecar.exists():
+                os.chmod(sidecar, 0o644)
+        with dashboard_codex_rollout_cache.CodexRolloutCache(cache_path) as cache:
+            cache.get_or_parse(rollout_path, lambda _path: events)
+            cache._commit_pending()
+            for suffix in ("", "-wal", "-shm"):
+                candidate = Path(str(cache_path) + suffix)
+                if candidate.exists():
+                    self.assertEqual(oct(candidate.stat().st_mode & 0o777), oct(0o600), suffix)
 
     def test_codex_rollout_cache_failure_falls_back_to_parser(self):
         cache_path = Path(self.tmpdir.name) / "cache-path-is-a-directory"
