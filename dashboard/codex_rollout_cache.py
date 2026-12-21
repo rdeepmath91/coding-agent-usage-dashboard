@@ -187,6 +187,21 @@ def _page_size_of(header: bytes) -> int:
     return 65536 if page_size == 1 else page_size
 
 
+def _size_metadata_valid(connection: sqlite3.Connection) -> bool:
+    """Whether every stored events_bytes is a non-negative integer.
+
+    SUM alone accepts text like 'bad' or a negative number as a valid total, so
+    the type and sign are checked explicitly wherever size metadata is trusted.
+    """
+    try:
+        row = connection.execute(
+            f"SELECT COALESCE(SUM(typeof(events_bytes) != 'integer' OR events_bytes < 0), 0) FROM {_TABLE}"
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    return int(row[0] or 0) == 0
+
+
 def _bounded_copy(source: Path, destination: Path, budget: int) -> int | None:
     """Copy at most ``budget`` bytes; return bytes copied, or None on failure.
 
@@ -809,12 +824,18 @@ class CodexRolloutCache:
             if exists:
                 before = {entry[0]: entry for entry in signature_at_preflight}
                 after = {entry[0]: entry for entry in _signature(self.path)}
+                # Only present entries are compared (an absent file is recorded as
+                # (path, None)): the read-only probe may create an empty -wal and
+                # a -shm beside a database that had neither, and those are
+                # transient SQLite artifacts, not committed state.
+                for key in list(before):
+                    if before[key][1] is None and after.get(key, (None, None))[1] is None:
+                        del before[key]
+                        after.pop(key, None)
                 for key, value in after.items():
                     if key in before:
                         continue
-                    # The only tolerated addition is a transient SQLite artifact
-                    # beside a database that had neither: -shm, or an empty -wal.
-                    if value[1] is None or not (key.endswith("-shm") or (key.endswith("-wal") and value[3] == 0)):
+                    if not (key.endswith("-shm") or (key.endswith("-wal") and value[3] == 0)):
                         self.path = None
                         return
                     before[key] = value
@@ -872,20 +893,10 @@ class CodexRolloutCache:
             if _classify_schema(connection) != "current":
                 self._disable()
                 return
-            # Counts are read before any persistent change: a cache whose own
-            # metadata is malformed is refused without being chmodded or
-            # switched to WAL. They are only validated here; the values used
-            # for admission are refreshed after the journal-mode switch below.
-            counts = self._counts()
-            if counts is None:
-                self._disable()
-                return
-            # A malformed events_bytes only fails when it is summed, so it is
-            # read here too: the covering index makes this a cheap index scan,
-            # and it must happen before any chmod or journal-mode change.
-            try:
-                connection.execute(f"SELECT MAX(events_bytes) FROM {_TABLE}").fetchone()
-            except sqlite3.Error:
+            # Size metadata is validated before any persistent change: a cache
+            # whose own metadata is malformed is refused without being
+            # chmodded or switched to WAL.
+            if not _size_metadata_valid(connection):
                 self._disable()
                 return
             # Everything is verified: only now change permissions.
@@ -903,9 +914,14 @@ class CodexRolloutCache:
                 self._disable()
                 return
             self._release_guard()
-            # Version before counts: a commit in between then only makes the
-            # counts newer than the version, never stale-but-current.
+            # Counts are read only now, after the journal-mode setup, and the
+            # data version is read first: a commit in between then only makes
+            # the counts newer than the version, never stale-but-current.
             self._data_version_seen = self._data_version()
+            counts = self._counts()
+            if counts is None:
+                self._disable()
+                return
             self._entry_count, self._event_bytes = counts
             self._prune_if_needed()
         except (OSError, sqlite3.Error, ValueError):
@@ -934,6 +950,15 @@ class CodexRolloutCache:
         """
         if self.path is None:
             return "foreign"
+        try:
+            # A definitive negative hot-journal verdict for exactly this file
+            # state is checked here, in the parent, before spawning the probe:
+            # the probe's live read-only open can refresh the journal's ctime,
+            # which would otherwise defeat the memo on every attempt.
+            if os.path.lexists(str(self.path) + "-journal") and _RECOVERY_MEMO.get(_signature(self.path)) is False:
+                return "recoverable"
+        except OSError:
+            pass
         return self._classify_in_child()
 
     def _recover_copy(self) -> tuple[bool | None, tuple]:
@@ -1004,12 +1029,9 @@ class CodexRolloutCache:
                 version = int(connection.execute("PRAGMA user_version").fetchone()[0])
                 owned = version <= CACHE_SCHEMA_VERSION and _classify_schema(connection) == "current"
                 if owned:
-                    # Its own size metadata must be readable too, or the live
+                    # Its own size metadata must be valid too, or the live
                     # open would reject it after recovering the original.
-                    try:
-                        connection.execute(f"SELECT COUNT(*), COALESCE(SUM(events_bytes), 0) FROM {_TABLE}").fetchone()
-                    except sqlite3.Error:
-                        owned = False
+                    owned = _size_metadata_valid(connection)
             finally:
                 connection.close()
             if not owned:
@@ -1132,12 +1154,10 @@ class CodexRolloutCache:
                 connection.commit()
                 kind = "current"
             if kind == "current":
-                # Existing size metadata must be readable before anything is
+                # Existing size metadata must be valid before anything is
                 # changed: a malformed value would otherwise be discovered only
                 # after a migration had already altered the database.
-                try:
-                    connection.execute(f"SELECT COUNT(*), COALESCE(SUM(events_bytes), 0) FROM {_TABLE}").fetchone()
-                except sqlite3.Error:
+                if not _size_metadata_valid(connection):
                     connection.rollback()
                     return False
                 # Repair rows the migration has not sized yet, in bounded batches
