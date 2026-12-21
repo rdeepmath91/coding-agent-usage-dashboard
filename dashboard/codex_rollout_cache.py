@@ -207,6 +207,11 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
         persist = head[:12] == b"\x00" * 12
         if not magic and not persist:
             return False
+        if persist and head[12:28] == b"\x00" * 16:
+            # A fully cleared header (a clean PERSIST leftover): no records are
+            # declared, so nothing can be recovered from it. Its size is not
+            # meaningful either (journal_size_limit truncates it).
+            return True
         if (
             original_pages <= 0
             or sector_size not in _SECTOR_SIZES
@@ -224,12 +229,6 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
             records = int.from_bytes(head[8:12], "big")
             if records != 0xFFFFFFFF and records and size < sector_size + records * (page_size + 8):
                 return False
-        if persist and size < 28:
-            return False
-        if persist and head[12:28] == b"\x00" * 16:
-            # A fully cleared header (a clean PERSIST leftover): no records are
-            # declared, so nothing can be recovered from it.
-            return True
         if persist and size < max(sector_size, 512):
             # An unsynced header must be a whole first sector.
             return False
@@ -263,16 +262,36 @@ def _page_size_of(header: bytes) -> int:
 
 
 def _committed_state(signature: tuple) -> tuple:
-    """A signature without ctime: what identifies committed content.
+    """A signature with sidecar ctime removed: what identifies committed content.
 
     ctime is the strongest identity for detecting a replacement, but a read-only
-    SQLite probe can refresh it on a journal, so comparisons made after such a
-    probe use this weaker view while keeping device, inode, size and mtime.
+    SQLite probe refreshes it on a journal, so comparisons made after such a
+    probe ignore it for sidecars while keeping device, inode, size and mtime.
+    The main file keeps its ctime: SQLite does not change it there.
     """
-    return tuple(
-        (entry[0],) + tuple(entry[1:5]) if entry[1] is not None else entry
-        for entry in signature
-    )
+    parts = []
+    for index, entry in enumerate(signature):
+        if entry[1] is None or index == 0:
+            parts.append(entry)
+        else:
+            parts.append(tuple(entry[:5]))
+    return tuple(parts)
+
+
+def _fit_batch(batch: list[tuple], byte_budget: int) -> list[tuple]:
+    """Trim a batch so its combined payload fits the budget (at least one row).
+
+    Each row's rollback footprint is roughly its event payload plus a page, so
+    bounding the batch keeps an interrupted migration recoverable.
+    """
+    if len(batch) <= 1:
+        return batch
+    total = 0
+    for index, (_, size) in enumerate(batch):
+        total += int(size or 0)
+        if total > byte_budget:
+            return batch[: max(index, 1)]
+    return batch
 
 
 def _size_metadata_valid(connection: sqlite3.Connection) -> bool | None:
@@ -479,10 +498,11 @@ def _preflight_child_main(source: str) -> int:
 
 
 def _readonly_is_owned(source: str) -> bool:
-    """Read-only proof that this is the current cache without any side effect.
+    """Read-only proof that this is our cache without any side effect.
 
     Used to decide whether a PERSIST journal is a legitimate part of an owned
-    cache. An immutable read creates nothing and sees the main file alone.
+    cache. An immutable read creates nothing and sees the main file alone. A
+    legacy schema counts too: it is what an interrupted migration leaves.
     """
     try:
         # mode=ro: immutable alone still lets SQLite create a missing database.
@@ -490,7 +510,7 @@ def _readonly_is_owned(source: str) -> bool:
     except sqlite3.Error:
         return False
     try:
-        return int(connection.execute("PRAGMA user_version").fetchone()[0]) <= CACHE_SCHEMA_VERSION and _classify_schema(connection) == "current"
+        return int(connection.execute("PRAGMA user_version").fetchone()[0]) <= CACHE_SCHEMA_VERSION and _classify_schema(connection) in ("current", "legacy")
     except (sqlite3.Error, ValueError):
         return False
     finally:
@@ -887,6 +907,7 @@ class CodexRolloutCache:
             if exists:
                 signature_at_preflight = _signature(self.path)
                 verdict = self._preflight()
+                recovery_verified = False
                 if verdict == "recoverable":
                     # Our own interrupted write left a hot journal. SQLite can
                     # only roll it back with a read-write open, so verify with a
@@ -898,6 +919,7 @@ class CodexRolloutCache:
                         self.path = None
                         return
                     verdict = "owned" if recovered else "foreign"
+                    recovery_verified = recovered
                 if verdict != "owned":
                     # Never touch a file that is not this cache's database: no
                     # chmod, no journal change, no checkpoint of someone else's
@@ -922,6 +944,9 @@ class CodexRolloutCache:
             # verdict no longer applies and the open is refused (the next call
             # re-probes). -shm is excluded because readers update it.
             guard: sqlite3.Connection | None = None
+            guard_failed = False
+            guard_needs_recovery = False
+            recovery_verified = False
             if exists:
                 before = {entry[0]: entry for entry in signature_at_preflight}
                 after = {entry[0]: entry for entry in _signature(self.path)}
@@ -967,17 +992,20 @@ class CodexRolloutCache:
                     if guard is not None:
                         guard.close()
                     guard = None
+                    guard_failed = True
                     code = getattr(error, "sqlite_errorcode", None)
                     name = str(getattr(error, "sqlite_errorname", "") or "")
-                    needs_recovery = code in (_SQLITE_READONLY_ROLLBACK, _SQLITE_BUSY_RECOVERY) or "ROLLBACK" in name or "RECOVERY" in name
-                    if needs_recovery and (
+                    guard_needs_recovery = code in (_SQLITE_READONLY_ROLLBACK, _SQLITE_BUSY_RECOVERY) or "ROLLBACK" in name or "RECOVERY" in name
+                    if guard_needs_recovery and recovery_verified and (
                         _committed_state(signature_at_preflight) == _committed_state(_signature(self.path))
                     ):
                         # A hot journal of our own was already verified by the
                         # private copy: SQLite can only roll it back with a
-                        # read-write open, so proceed. Only the committed state
-                        # is compared: the guard's own read-only probe refreshes
-                        # a journal's ctime, which would otherwise reject itself.
+                        # read-write open, so proceed. Only the sidecars are
+                        # compared without ctime: the guard's own read-only
+                        # probe refreshes a journal's ctime, which would
+                        # otherwise reject itself. The main file's ctime is
+                        # kept, since SQLite does not change it there.
                         pass
                     else:
                         # Without the guard reader the read-write close would
@@ -985,6 +1013,24 @@ class CodexRolloutCache:
                         # the WAL), so the open is refused instead of continued.
                         self.path = None
                         return
+            if guard_failed and guard_needs_recovery and recovery_verified:
+                # The guard failed only because a rollback is pending, which
+                # the verified private copy already approved. It is retried
+                # once after closing everything that competes for the journal
+                # lock; a second failure is final.
+                if self._open_guard is not None:
+                    self._open_guard.close()
+                self._open_guard = None
+                try:
+                    guard = sqlite3.connect(f"file:{quote(str(self.path))}?mode=ro", uri=True, timeout=0.5)
+                    guard.execute("SELECT COUNT(*) FROM sqlite_schema").fetchone()
+                    guard_failed = False
+                except (sqlite3.Error, ValueError):
+                    if guard is not None:
+                        guard.close()
+                    guard = None
+                    self.path = None
+                    return
             try:
                 connection = sqlite3.connect(self.path, timeout=0.1)
             except sqlite3.Error:
@@ -1040,9 +1086,6 @@ class CodexRolloutCache:
                     connection.execute("PRAGMA journal_mode = WAL")
                 except sqlite3.Error:
                     pass
-            if not self._secure_files():
-                self._disable()
-                return
             self._release_guard()
             # Counts are read only now, after the journal-mode setup, and the
             # data version is read first: a commit in between then only makes
@@ -1053,6 +1096,11 @@ class CodexRolloutCache:
                 self._disable()
                 return
             self._entry_count, self._event_bytes = counts
+            # The WAL now exists: its permissions are tightened here, after every
+            # check has passed, so a failure cannot leave a half-secured cache.
+            if not self._secure_files():
+                self._disable()
+                return
             self._prune_if_needed()
         except (OSError, sqlite3.Error, ValueError):
             self._disable()
@@ -1168,13 +1216,25 @@ class CodexRolloutCache:
                 version = int(connection.execute("PRAGMA user_version").fetchone()[0])
                 kind = _classify_schema(connection) if version <= CACHE_SCHEMA_VERSION else None
                 owned = kind in ("current", "legacy")
-                if owned:
+                if owned and kind == "current":
                     # Its own size metadata must be valid too, or the live
                     # open would reject it after recovering the original. Only
                     # a definitive answer is remembered: an indeterminate read
                     # failure must not become a permanent refusal.
                     metadata = _size_metadata_valid(connection)
                     owned = metadata is True
+                    if owned:
+                        # The pending backfill must not overflow either: the
+                        # live open would truncate the original before finding
+                        # out.
+                        try:
+                            projected = connection.execute(
+                                f"SELECT COALESCE(SUM(CASE WHEN events_bytes = 0 THEN length(events_json) ELSE events_bytes END), 0) "
+                                f"FROM {_TABLE}"
+                            ).fetchone()[0]
+                            owned = 0 <= int(projected or 0) <= _SQLITE_INT_MAX
+                        except sqlite3.Error:
+                            owned = False
             finally:
                 connection.close()
             if not owned and metadata is not None:
@@ -1339,10 +1399,15 @@ class CodexRolloutCache:
                     if version > CACHE_SCHEMA_VERSION or _classify_schema(connection) is None:
                         connection.rollback()
                         return False
+                    # Bounded by bytes as well as rows: a batch's rollback
+                    # footprint must stay inside the recovery-copy limit, or an
+                    # interrupted migration could not be recovered.
                     batch = connection.execute(
                         f"SELECT rowid, length(events_json) FROM {_TABLE} "
-                        f"WHERE events_bytes = 0 AND length(events_json) > 0 LIMIT 128"
+                        f"WHERE events_bytes = 0 AND length(events_json) > 0 "
+                        f"ORDER BY rowid LIMIT 128"
                     ).fetchall()
+                    batch = _fit_batch(batch, _RECOVERY_COPY_LIMIT_BYTES // 3)
                     if not batch:
                         connection.rollback()
                         break
