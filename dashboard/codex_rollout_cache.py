@@ -160,16 +160,20 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
         if head[:8] == _ROLLBACK_JOURNAL_MAGIC:
             return True
         # PERSIST mode keeps the file and clears its header instead of deleting
-        # it. An interrupted transaction can leave that header partially
-        # written: the first fields zero, then the nonce, database size, sector
-        # size and page size. So a zeroed prefix is accepted only when what
-        # follows is a plausible header, never for arbitrary data.
+        # it. A fully cleared header is the ordinary case. An interrupted
+        # transaction can leave it partially written, with the first fields zero
+        # and the rest populated, so that form is accepted only when every
+        # remaining field is structurally plausible.
+        if head == b"\x00" * len(head):
+            return True
         if len(head) < 28 or head[:12] != b"\x00" * 12:
             return False
+        original_pages = int.from_bytes(head[16:20], "big")
         sector_size = int.from_bytes(head[20:24], "big")
         page_size = int.from_bytes(head[24:28], "big")
         return (
-            512 <= sector_size <= 65536
+            original_pages > 0
+            and 512 <= sector_size <= 65536
             and sector_size % 512 == 0
             and 512 <= page_size <= 65536
             and page_size % 512 == 0
@@ -203,13 +207,16 @@ def _page_size_of(header: bytes) -> int:
     return 65536 if page_size == 1 else page_size
 
 
-def _size_metadata_valid(connection: sqlite3.Connection) -> bool:
+def _size_metadata_valid(connection: sqlite3.Connection) -> bool | None:
     """Whether stored events_bytes values form a usable total.
+
+    True or False when that is definitively known, None when the check itself
+    failed (an I/O error, a lock): a refusal must not be remembered from an
+    indeterminate answer, or a transient failure would become permanent.
 
     SUM alone accepts text like 'bad' or a negative number as a valid total, and
     an aggregate that overflows a 64-bit integer raises only when summed, so the
-    total is computed here with the same expression the counts use. Every place
-    that trusts size metadata checks this before mutating anything.
+    total is computed here with the same expression the counts use.
     """
     try:
         row = connection.execute(
@@ -218,7 +225,7 @@ def _size_metadata_valid(connection: sqlite3.Connection) -> bool:
             f"FROM {_TABLE}"
         ).fetchone()
     except sqlite3.Error:
-        return False
+        return None
     if int(row[2] or 0):
         return False
     return 0 <= int(row[1] or 0) <= _SQLITE_INT_MAX
@@ -749,7 +756,6 @@ class CodexRolloutCache:
         self._event_bytes = 0
         self._data_version_seen: int | None = None
         self._open_guard: sqlite3.Connection | None = None
-        self._memo_file: Path | None = None
         self.path: Path | None = None
         if not path:
             return
@@ -764,11 +770,6 @@ class CodexRolloutCache:
             if expanded.startswith("~"):
                 return
             self.path = Path(expanded)
-            # Refusals are remembered beside the cache, on disk: the dashboard
-            # loads each range in a fresh worker process, so an in-memory memo
-            # would never be shared and a large rejected journal would be
-            # copied again for every range.
-            self._memo_file = Path(str(self.path) + ".refused")
             if self.path.is_symlink():
                 self.path = None
                 return
@@ -844,32 +845,23 @@ class CodexRolloutCache:
             if exists:
                 before = {entry[0]: entry for entry in signature_at_preflight}
                 after = {entry[0]: entry for entry in _signature(self.path)}
-                # Only present entries are compared (an absent file is recorded as
-                # (path, None)), and only on the side that has the file: the
-                # read-only probe may create an empty -wal and a -shm beside a
-                # database that had neither, and those are transient SQLite
-                # artifacts, not committed state. A committed WAL that shrank to
-                # nothing is still a change, so the before-side value wins.
+                # A file present before must be present and identical now, so a
+                # replacement is refused. A file absent before may only appear
+                # as a transient SQLite artifact (a -shm, or an empty -wal from
+                # the read-only probe), never with committed content.
                 allowed_new = {"-wal": lambda value: value[3] == 0, "-shm": lambda value: True}
-                merged: dict[str, tuple] = {}
-                for key in set(before) | set(after):
-                    old = before.get(key)
+                for key, old in before.items():
                     new = after.get(key)
-                    old_present = old is not None and old[1] is not None
+                    old_present = old[1] is not None
                     new_present = new is not None and new[1] is not None
-                    if old_present and new_present:
-                        merged[key] = new
-                    elif old_present:
-                        merged[key] = old
-                    elif new_present:
+                    if old_present and old != new:
+                        self.path = None
+                        return
+                    if not old_present and new_present:
                         allowed = allowed_new.get(key[len(str(self.path)):])
                         if allowed is None or not allowed(new):
                             self.path = None
                             return
-                        merged[key] = new
-                if merged != {key: value for key, value in after.items() if value[1] is not None}:
-                    self.path = None
-                    return
                 # One read-only connection does double duty: its read makes it a
                 # real reader, so the read-write close skips its checkpoint (a
                 # concurrent commit cannot be recovered into the main file), and
@@ -965,27 +957,10 @@ class CodexRolloutCache:
 
     def _memo_negative(self, signature: tuple) -> bool:
         """Whether this exact file state was already proven unrecoverable."""
-        if _RECOVERY_MEMO.get(signature) is False:
-            return True
-        if self._memo_file is None:
-            return False
-        try:
-            stored = self._memo_file.read_text(encoding="ascii").strip()
-        except OSError:
-            return False
-        if stored != repr(signature):
-            return False
-        _RECOVERY_MEMO[signature] = False
-        return True
+        return _RECOVERY_MEMO.get(signature) is False
 
     def _remember_negative(self, signature: tuple) -> None:
         _RECOVERY_MEMO[signature] = False
-        if self._memo_file is None:
-            return
-        try:
-            self._memo_file.write_text(repr(signature), encoding="ascii")
-        except OSError:
-            pass
 
     def _preflight(self) -> str:
         """Decide ownership from the committed state without touching the original.
@@ -1080,13 +1055,17 @@ class CodexRolloutCache:
                 # a future or foreign database in the original would modify it.
                 version = int(connection.execute("PRAGMA user_version").fetchone()[0])
                 owned = version <= CACHE_SCHEMA_VERSION and _classify_schema(connection) == "current"
+                metadata: bool | None = True
                 if owned:
                     # Its own size metadata must be valid too, or the live
-                    # open would reject it after recovering the original.
-                    owned = _size_metadata_valid(connection)
+                    # open would reject it after recovering the original. Only
+                    # a definitive answer is remembered: an indeterminate read
+                    # failure must not become a permanent refusal.
+                    metadata = _size_metadata_valid(connection)
+                    owned = metadata is True
             finally:
                 connection.close()
-            if not owned:
+            if not owned and metadata is not None:
                 # Definitive for this file state, unlike an I/O failure.
                 self._remember_negative(signature)
             return owned, signature
@@ -1127,6 +1106,7 @@ class CodexRolloutCache:
                 stat.st_ino,
                 stat.st_size,
                 stat.st_mtime_ns,
+                stat.st_ctime_ns,
                 tuple(sidecars),
             )
         except (OSError, ValueError):
@@ -1163,7 +1143,7 @@ class CodexRolloutCache:
         """Make the cache and its sidecars private; False if that is impossible."""
         if self.path is None:
             return False
-        for suffix in ("", "-wal", "-shm", "-journal", ".refused"):
+        for suffix in ("", "-wal", "-shm", "-journal"):
             candidate = Path(str(self.path) + suffix)
             try:
                 if not os.path.lexists(candidate):
@@ -1255,6 +1235,12 @@ class CodexRolloutCache:
                 # database we were migrating: a concurrent writer may have
                 # upgraded it to a newer version or replaced its schema.
                 if version > CACHE_SCHEMA_VERSION or _classify_schema(connection) is None:
+                    connection.rollback()
+                    return False
+                # The repairs above could have pushed the aggregate over the
+                # integer limit even though it was valid before them, so the
+                # projection is checked before the version is advanced.
+                if _size_metadata_valid(connection) is not True:
                     connection.rollback()
                     return False
             connection.execute(
