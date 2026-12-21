@@ -94,6 +94,15 @@ def _snapshot_relative_range_bucket(
     return int(time.time() // SNAPSHOT_RELATIVE_RANGE_TTL_SECONDS)
 
 
+def _codex_freshness_bucket() -> int | None:
+    # Rollout appends don't touch the state DB, so completed results need a
+    # bounded reuse window. With no Codex source there is nothing to refresh, and
+    # an unconditional bucket would rebuild and retain duplicate snapshots.
+    if not dashboard_config.codex_source_available():
+        return None
+    return rollout_freshness_bucket()
+
+
 def _snapshot_key(
     days: int | None,
     start_ms: int | None = None,
@@ -107,7 +116,7 @@ def _snapshot_key(
         start_ms,
         end_ms,
         _snapshot_relative_range_bucket(days, start_ms, end_ms),
-        rollout_freshness_bucket(),
+        _codex_freshness_bucket(),
         *_sqlite_live_signatures(dashboard_config.DB_PATH),
         *_sqlite_live_signatures(dashboard_config.CODEX_STATE_PATH),
         _file_signature(dashboard_config.CODEX_SESSIONS_DIR),

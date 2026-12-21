@@ -5,11 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
+import tempfile
 import time
 from pathlib import Path
-from typing import Callable
-from urllib.parse import quote
+from typing import Callable, Iterable
 
 CACHE_SCHEMA_VERSION = 2
 MAX_CACHE_ENTRIES = 8192
@@ -75,12 +76,16 @@ _timezone_cache: dict[tuple, str] = {}
 
 
 def _timezone_fingerprint() -> str:
-    """Identity of the current timezone's UTC offsets across three years.
+    """Identity of the timezone used to interpret naive timestamps.
 
-    Recomputed whenever the process timezone changes (time.tzset updates
-    time.tzname/time.timezone), so callers never reuse another zone's entries.
+    Offsets sampled across three years distinguish most zones, but zones that
+    agree over that window (America/Vancouver vs America/Los_Angeles around a
+    given date) would still collide, so the configured zone name is included
+    when TZ names a real zone. Recomputed whenever the process timezone changes
+    (time.tzset updates TZ/time.tzname/time.timezone).
     """
-    key = (time.tzname, time.timezone, time.altzone)
+    zone = os.environ.get("TZ", "")
+    key = (zone, time.tzname, time.timezone, time.altzone)
     cached = _timezone_cache.get(key)
     if cached is not None:
         return cached
@@ -92,7 +97,7 @@ def _timezone_fingerprint() -> str:
         if gmtoff is None:
             gmtoff = int(time.mktime(local) - stamp)
         offsets.append(int(gmtoff))
-    fingerprint = "|".join([*key[0], *(str(offset) for offset in offsets)])
+    fingerprint = "|".join([zone, *key[1], *(str(offset) for offset in offsets)])
     _timezone_cache[key] = fingerprint
     return fingerprint
 
@@ -159,12 +164,29 @@ def _row_bytes(value: object) -> int | None:
     return value
 
 
+def _is_plain_index(index_row: tuple) -> bool:
+    """True for an ordinary non-unique, non-partial index (seq, name, unique, origin, partial)."""
+    return index_row[2] == 0 and index_row[3] == "c" and index_row[4] == 0
+
+
+def _index_shape(connection: sqlite3.Connection, index_name: str, index_column: str) -> bool:
+    """A plain ascending BINARY index on exactly index_column of the cache table."""
+    rows = connection.execute(f"PRAGMA index_xinfo({index_name})").fetchall()
+    # (seqno, cid, name, desc, coll, key) plus one trailing rowid row.
+    keyed = [row for row in rows if row[5]]
+    if len(keyed) != 1 or len(rows) != 2:
+        return False
+    seqno, _cid, name, desc, coll, _key = keyed[0]
+    return seqno == 0 and name == index_column and desc == 0 and str(coll).upper() == "BINARY"
+
+
 def _classify_schema(connection: sqlite3.Connection) -> str | None:
     """Return 'empty', 'legacy' or 'current' for this cache's database, else None.
 
     Only the exact known cache shapes qualify: any other table, view, trigger or
-    index, or a same-named table with different column or index definitions,
-    means the file belongs to something else and must not be modified.
+    index, or a same-named table with different column definitions, generated
+    columns, constraints or index properties, means the file belongs to something
+    else and must not be modified.
     """
     try:
         rows = connection.execute(
@@ -178,22 +200,38 @@ def _classify_schema(connection: sqlite3.Connection) -> str | None:
             return None
         if not tables:
             return "empty" if not rows else None
+        # table_xinfo adds hidden rows (generated columns) that table_info omits.
         columns = tuple(
             (row[1], str(row[2]).upper(), int(row[3]), row[4], int(row[5]))
-            for row in connection.execute(f"PRAGMA table_info({_TABLE})").fetchall()
+            for row in connection.execute(f"PRAGMA table_xinfo({_TABLE})").fetchall()
+            if int(row[6]) == 0
         )
-        for index_name, index_column in _EXPECTED_INDEXES.items():
-            if index_name not in indexes:
+        hidden = [
+            row for row in connection.execute(f"PRAGMA table_xinfo({_TABLE})").fetchall() if int(row[6]) != 0
+        ]
+        if hidden:
+            return None
+        # Exactly the primary-key autoindex for path, plus our plain indexes.
+        index_list = connection.execute(f"PRAGMA index_list({_TABLE})").fetchall()
+        for index_row in index_list:
+            name, origin = index_row[1], index_row[3]
+            if origin == "pk":
+                pk_columns = [r[2] for r in connection.execute(f"PRAGMA index_info({name})").fetchall()]
+                if index_row[2] != 1 or pk_columns != ["path"]:
+                    return None
                 continue
-            index_columns = [
-                row[2] for row in connection.execute(f"PRAGMA index_info({index_name})").fetchall()
-            ]
-            index_row = connection.execute(
-                "SELECT tbl_name FROM sqlite_master WHERE type = 'index' AND name = ?",
-                (index_name,),
-            ).fetchone()
-            if index_columns != [index_column] or index_row is None or index_row[0] != _TABLE:
+            if origin != "c" or name not in _EXPECTED_INDEXES or not _is_plain_index(index_row):
                 return None
+            if not _index_shape(connection, name, _EXPECTED_INDEXES[name]):
+                return None
+        for index_name in _EXPECTED_INDEXES:
+            if index_name in indexes:
+                target = connection.execute(
+                    "SELECT tbl_name FROM sqlite_master WHERE type = 'index' AND name = ?",
+                    (index_name,),
+                ).fetchone()
+                if target is None or target[0] != _TABLE:
+                    return None
         if columns == _LEGACY_DEFS:
             return "legacy"
         if columns in _CURRENT_DEFS:
@@ -203,6 +241,30 @@ def _classify_schema(connection: sqlite3.Connection) -> str | None:
     return None
 
 
+def _aliases_any(candidate: Path, reserved: Iterable[str]) -> bool:
+    """True if candidate names the same file as any reserved source path.
+
+    realpath covers lexical aliases and symlinks; samefile covers hardlinks.
+    Uncertain cases return True so the cache is skipped rather than risk
+    overwriting a source file.
+    """
+    try:
+        candidate_real = os.path.realpath(candidate)
+    except (OSError, ValueError):
+        return True
+    for item in reserved:
+        if not item:
+            continue
+        try:
+            if os.path.realpath(item) == candidate_real:
+                return True
+            if os.path.exists(candidate) and os.path.exists(item) and os.path.samefile(candidate, item):
+                return True
+        except (OSError, ValueError):
+            return True
+    return False
+
+
 class CodexRolloutCache:
     """Cache selected usage events by path and cheap filesystem metadata.
 
@@ -210,12 +272,17 @@ class CodexRolloutCache:
     into the cache. A cache failure falls back to parsing the source file.
     """
 
-    def __init__(self, path: str | os.PathLike[str] | None):
+    def __init__(
+        self,
+        path: str | os.PathLike[str] | None,
+        reserved_paths: Iterable[str] = (),
+    ):
         self._connection: sqlite3.Connection | None = None
         self._pending_writes = 0
         self._last_commit = time.monotonic()
         self._entry_count = 0
         self._event_bytes = 0
+        self._data_version_seen: int | None = None
         self.path: Path | None = None
         if not path:
             return
@@ -231,6 +298,11 @@ class CodexRolloutCache:
                 return
             self.path = Path(expanded)
             if self.path.is_symlink():
+                self.path = None
+                return
+            if _aliases_any(self.path, reserved_paths):
+                # The configured cache path names a source rollout: writing SQLite
+                # pages there would destroy the JSONL it is supposed to cache.
                 self.path = None
                 return
             exists = self.path.exists()
@@ -271,6 +343,7 @@ class CodexRolloutCache:
                 self._disable()
                 return
             self._entry_count, self._event_bytes = counts
+            self._data_version_seen = self._data_version()
             self._prune_if_needed()
         except (OSError, sqlite3.Error, ValueError):
             self._disable()
@@ -284,33 +357,31 @@ class CodexRolloutCache:
             return False
 
     def _preflight(self) -> bool:
-        """Inspect an existing file read-only before opening it for writing.
+        """Decide ownership from the committed state without touching the original.
 
-        Uses immutable mode so SQLite neither creates -shm/-wal files nor
-        checkpoints someone else's WAL.
+        A read-only connection would still create -shm and recover (checkpoint) a
+        foreign WAL, so copy the database and its sidecars to a scratch directory
+        and inspect the copy normally: it sees WAL content exactly as a real open
+        would, and any recovery happens to the copy.
         """
         if self.path is None:
             return False
-        uri = f"file:{quote(str(self.path))}?mode=ro&immutable=1"
         try:
-            connection = sqlite3.connect(uri, uri=True, timeout=0.1)
-        except sqlite3.Error:
+            with tempfile.TemporaryDirectory(prefix="codex-cache-preflight-") as scratch:
+                copy_path = Path(scratch) / "probe.sqlite3"
+                shutil.copyfile(self.path, copy_path)
+                for suffix in ("-wal", "-shm"):
+                    sidecar = Path(str(self.path) + suffix)
+                    if sidecar.is_file() and not sidecar.is_symlink():
+                        shutil.copyfile(sidecar, Path(str(copy_path) + suffix))
+                connection = sqlite3.connect(copy_path, timeout=0.1)
+                try:
+                    connection.execute("PRAGMA busy_timeout=100")
+                    return _classify_schema(connection) is not None
+                finally:
+                    connection.close()
+        except (OSError, sqlite3.Error, ValueError):
             return False
-        try:
-            connection.execute("PRAGMA busy_timeout=100")
-            kind = _classify_schema(connection)
-        except sqlite3.Error:
-            return False
-        finally:
-            connection.close()
-        if kind in ("legacy", "current"):
-            return True
-        if kind == "empty":
-            # Immutable reads ignore the WAL: an apparently empty main file may
-            # still hold a foreign schema in pending WAL frames. Only treat it as
-            # ours when there is no pending WAL content to recover and mutate.
-            return not self._has_pending_wal()
-        return False
 
     def _secure_files(self) -> bool:
         """Make the cache and its sidecars private; False if that is impossible."""
@@ -497,56 +568,84 @@ class CodexRolloutCache:
         self._pending_writes = 0
         self._last_commit = time.monotonic()
 
-    def _prune_if_needed(self, *, force: bool = False) -> None:
+    def _data_version(self) -> int | None:
         connection = self._connection
         if connection is None:
+            return None
+        try:
+            return int(connection.execute("PRAGMA data_version").fetchone()[0])
+        except sqlite3.Error:
+            return None
+
+    def _sync_counts(self, data_version: int | None) -> None:
+        """Re-read authoritative counts only when another connection wrote.
+
+        PRAGMA data_version changes when a different connection commits, not for
+        this connection's own writes (which are tracked incrementally), so a
+        cold fill no longer aggregates the whole table on every admission.
+        """
+        if data_version is None:
             return
-        if not force and self._entry_count <= MAX_CACHE_ENTRIES and self._event_bytes <= MAX_CACHE_BYTES:
+        if data_version == self._data_version_seen:
             return
         counts = self._counts()
         if counts is None:
             self._disable()
             return
         self._entry_count, self._event_bytes = counts
+        self._data_version_seen = data_version
+
+    def _prune_if_needed(self, *, force: bool = False) -> None:
+        connection = self._connection
+        if connection is None:
+            return
+        if not force and self._entry_count <= MAX_CACHE_ENTRIES and self._event_bytes <= MAX_CACHE_BYTES:
+            return
+        # Another instance's committed writes are visible through data_version.
+        self._sync_counts(self._data_version())
+        if self._connection is None:
+            return
         if self._entry_count <= MAX_CACHE_ENTRIES and self._event_bytes <= MAX_CACHE_BYTES:
             self._maybe_commit(force=force)
             return
         entry_target = max(1, int(MAX_CACHE_ENTRIES * _PRUNE_TARGET_RATIO))
         byte_target = max(1, int(MAX_CACHE_BYTES * _PRUNE_TARGET_RATIO))
-        evicted: list[tuple[str]] = []
-        kept_paths: set[str] = set()
+        evicted: list[tuple[int]] = []
+        kept = 0
         kept_bytes = 0
         try:
             cursor = connection.execute(
-                f"SELECT path, events_bytes FROM {_TABLE} ORDER BY parsed_at_ns DESC, path DESC"
+                f"SELECT rowid, events_bytes FROM {_TABLE} ORDER BY parsed_at_ns DESC, rowid DESC"
             )
             while True:
                 rows = cursor.fetchmany(256)
                 if not rows:
                     break
-                for path, byte_count in rows:
+                for rowid, byte_count in rows:
                     byte_count = _row_bytes(byte_count)
                     if byte_count is None:
                         self._disable()
                         return
-                    if not kept_paths:
+                    if not kept:
                         # Keep the newest entry if it fits the hard caps, even when
                         # it alone exceeds the low-water target.
                         entry_limit, byte_limit = MAX_CACHE_ENTRIES, MAX_CACHE_BYTES
                     else:
                         entry_limit, byte_limit = entry_target, byte_target
-                    if len(kept_paths) < entry_limit and kept_bytes + byte_count <= byte_limit:
-                        kept_paths.add(path)
+                    if kept < entry_limit and kept_bytes + byte_count <= byte_limit:
+                        kept += 1
                         kept_bytes += byte_count
                     else:
-                        evicted.append((path,))
+                        evicted.append((rowid,))
             if evicted:
-                connection.executemany(f"DELETE FROM {_TABLE} WHERE path = ?", evicted)
-                self._entry_count = len(kept_paths)
+                # Key on rowid: a legacy NULL path can never be matched by path.
+                connection.executemany(f"DELETE FROM {_TABLE} WHERE rowid = ?", evicted)
+                self._entry_count = kept
                 self._event_bytes = kept_bytes
                 connection.commit()
                 self._pending_writes = 0
                 self._last_commit = time.monotonic()
+                self._data_version_seen = self._data_version()
         except sqlite3.Error:
             self._disable()
 

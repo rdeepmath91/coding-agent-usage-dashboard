@@ -540,7 +540,10 @@ def codex_records(
         conn.close()
 
     records: list[dict] = []
-    with CodexRolloutCache(config.CODEX_ROLLOUT_CACHE_PATH) as rollout_cache:
+    # Reserve every source rollout: a cache-path override must never be able to
+    # overwrite (or open as SQLite) a file the dashboard reads.
+    reserved = [row["rollout_path"] for row in rows if row["rollout_path"]]
+    with CodexRolloutCache(config.CODEX_ROLLOUT_CACHE_PATH, reserved_paths=reserved) as rollout_cache:
         for row in rows:
             events = _iter_codex_usage_events(row["rollout_path"], cache=rollout_cache)
             deltas = _collect_deltas(
