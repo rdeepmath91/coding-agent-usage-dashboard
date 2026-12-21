@@ -2986,17 +2986,16 @@ class DashboardApiTests(unittest.TestCase):
                 [(f"k{index}", payload, len(payload), index) for index in range(3000)],
             )
             connection.commit()
-            self.assertGreater(cache_path.stat().st_size, dashboard_codex_rollout_cache._PROBE_BYTES
-                               if hasattr(dashboard_codex_rollout_cache, "_PROBE_BYTES") else 1)
-        # _copy_bounded runs inside the child, so exercise it directly: a probe of
-        # a database far larger than the bound must stay bounded and still
-        # classify the schema (which lives at the start of the file).
+            self.assertGreater(cache_path.stat().st_size, 8 * 1024 * 1024)
+        # The probe materializes only schema-referenced pages, so its cost is
+        # bounded by the schema, not by the size of the database.
         scratch = Path(self.tmpdir.name) / "probe-scratch"
         scratch.mkdir()
-        self.assertTrue(dashboard_codex_rollout_cache._classify_copy(str(cache_path), str(scratch)))
-        probe_size = (scratch / "probe.sqlite3").stat().st_size
-        self.assertLessEqual(probe_size, dashboard_codex_rollout_cache._PROBE_BYTES)
-        self.assertGreater(cache_path.stat().st_size, dashboard_codex_rollout_cache._PROBE_BYTES)
+        self.assertEqual(dashboard_codex_rollout_cache._classify_copy(str(cache_path), str(scratch)), 1)
+        # The probe is sparse: only schema-referenced pages are written, so its
+        # allocated blocks, not its logical size, measure the work done.
+        allocated = (scratch / "probe.sqlite3").stat().st_blocks * 512
+        self.assertLess(allocated, cache_path.stat().st_size // 4)
 
     def test_codex_rollout_cache_rejects_unspaced_constraints(self):
         setups = (
@@ -3145,6 +3144,74 @@ class DashboardApiTests(unittest.TestCase):
             dashboard_codex_rollout_cache._sweep_stale_preflight_dirs()
         self.assertTrue((symlinked / "data").exists())
         self.assertTrue(target.exists())
+
+    def test_codex_rollout_cache_refuses_database_at_sidecar_name(self):
+        # A complete SQLite database sitting at cache.db-wal (or -shm/-journal)
+        # belongs to something else; a live open would delete or absorb it.
+        for suffix in ("-wal", "-shm", "-journal"):
+            cache_path = Path(self.tmpdir.name) / f"sidecar-db{suffix.replace('-', '_')}.sqlite3"
+            with dashboard_codex_rollout_cache.CodexRolloutCache(cache_path):
+                pass
+            sidecar = Path(str(cache_path) + suffix)
+            conn = sqlite3.connect(sidecar)
+            try:
+                conn.execute("CREATE TABLE unrelated (id INTEGER)")
+                conn.execute("INSERT INTO unrelated VALUES (1)")
+                conn.commit()
+            finally:
+                conn.close()
+            before = sidecar.read_bytes()
+            cache = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
+            try:
+                self.assertIsNone(cache._connection, suffix)
+            finally:
+                cache.close()
+            self.assertEqual(sidecar.read_bytes(), before, suffix)
+
+    def test_codex_rollout_cache_refuses_reserved_parent_directory(self):
+        state_path = Path(self.tmpdir.name) / "state.sqlite"
+        conn = sqlite3.connect(state_path)
+        try:
+            conn.execute("CREATE TABLE threads (id INTEGER)")
+            conn.commit()
+        finally:
+            conn.close()
+        # The cache's parent directory would be created exactly where a state
+        # sidecar belongs, breaking access to the state database.
+        cache_path = Path(str(state_path) + "-journal") / "cache.db"
+        cache = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path, reserved_paths=[str(state_path) + "-journal"])
+        try:
+            self.assertIsNone(cache._connection)
+        finally:
+            cache.close()
+        self.assertFalse(Path(str(state_path) + "-journal").exists())
+        probe = sqlite3.connect(state_path)
+        try:
+            probe.execute("INSERT INTO threads VALUES (5)")
+            probe.commit()
+        finally:
+            probe.close()
+
+    def test_codex_rollout_cache_refuses_future_version_committed_in_wal(self):
+        cache_path = Path(self.tmpdir.name) / "future-in-wal.sqlite3"
+        with dashboard_codex_rollout_cache.CodexRolloutCache(cache_path):
+            pass
+        script = (
+            "import os, sqlite3, sys\n"
+            "conn = sqlite3.connect(sys.argv[1])\n"
+            "conn.execute('PRAGMA wal_autocheckpoint = 0')\n"
+            "conn.execute('PRAGMA user_version = 99')\n"
+            "conn.commit()\n"
+            "os._exit(0)\n"
+        )
+        subprocess.run([sys.executable, "-c", script, str(cache_path)], check=True)
+        main_before = cache_path.read_bytes()
+        cache = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
+        try:
+            self.assertIsNone(cache._connection)
+        finally:
+            cache.close()
+        self.assertEqual(cache_path.read_bytes(), main_before)
 
     def test_codex_rollout_cache_failure_falls_back_to_parser(self):
         cache_path = Path(self.tmpdir.name) / "cache-path-is-a-directory"

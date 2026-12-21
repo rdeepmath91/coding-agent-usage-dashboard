@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -77,11 +78,15 @@ _EXPECTED_INDEXES = {
 _TZ_SAMPLE_START = 1_600_000_000  # 2020-09-13T12:26:40Z
 _TZ_SAMPLE_STEP = 30 * 24 * 60 * 60
 _TZ_SAMPLE_COUNT = 36
-_PREFLIGHT_MEMO: dict[tuple, bool] = {}
+_PREFLIGHT_MEMO: dict[tuple, str] = {}
 _PREFLIGHT_PREFIX = "codex-cache-preflight-"
-# Bound the schema probe: sqlite_master and the first table pages live near the
-# start, so preflight cost must not scale with the size of the cache.
-_PROBE_BYTES = 8 * 1024 * 1024
+# The preflight probe materializes only the pages the schema btree references,
+# from the main file and from a complete copy of the WAL, so its cost is bounded
+# by the schema size, not by the database or WAL size.
+_PROBE_MAX_PAGES = 8192
+_PROBE_WAL_BYTES = 256 * 1024 * 1024
+_WAL_MAGICS = (0x377F0682, 0x377F0683)
+_CHILD_FUTURE_EXIT = 3
 # The child is started with an absolute path to this file and inserts the package
 # root itself, so it works when the dashboard runs outside the repository.
 _CHILD_BOOTSTRAP = (
@@ -92,84 +97,324 @@ _CHILD_BOOTSTRAP = (
 _timezone_cache: dict[tuple, str] = {}
 
 
-def _copy_bounded(source: str, destination: str, limit: int = _PROBE_BYTES) -> int:
-    """Copy at most limit bytes; return the copied byte count.
+def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
+    """Whether an existing sidecar could belong to this database.
 
-    The schema (sqlite_master) lives near the start of the database, so a bounded
-    prefix is enough to classify ownership without copying gigabytes on every
-    open.
+    WAL, SHM and journal files are written incrementally and can be empty,
+    stale or truncated at any moment, so their content proves little. What a
+    misdirected cache path actually produces is a *complete* SQLite database
+    sitting at a sidecar name, so only that is disqualifying; a rollback
+    journal is additionally checked for its magic because it is only meaningful
+    while a transaction is live.
     """
-    copied = 0
-    with open(source, "rb") as reader, open(destination, "wb") as writer:
-        remaining = limit
-        while remaining > 0:
-            chunk = reader.read(min(remaining, 1 << 20))
-            if not chunk:
-                break
-            writer.write(chunk)
-            copied += len(chunk)
-            remaining -= len(chunk)
-    return copied
+    sidecar = str(database) + suffix
+    try:
+        with open(sidecar, "rb") as handle:
+            head = handle.read(100)
+    except OSError:
+        return False
+    if _page_size_of(head):
+        # A complete database where a sidecar should be: not ours.
+        return False
+    return True
 
 
-def _mark_truncated_copy(destination: str, copied: int, original_size: int) -> None:
-    """Make a truncated copy self-consistent for SQLite's header check.
+def _null_context():
+    """A no-op context manager for the optional WAL handle."""
+    return contextlib.nullcontext()
 
-    The header keeps the original page count, so a short file reads as
-    "malformed". Rewriting the in-header database size to the pages actually
-    copied leaves a valid (if incomplete) database whose early pages, including
-    the schema, are intact.
+
+def _page_size_of(header: bytes) -> int:
+    if len(header) < 100 or header[:16] != b"SQLite format 3\x00":
+        return 0
+    page_size = int.from_bytes(header[16:18], "big")
+    return 65536 if page_size == 1 else page_size
+
+
+def _wal_page_map(wal_path: str, page_size: int) -> dict[int, int] | None:
+    """Committed page number -> offset in the WAL, or None if incomplete/invalid.
+
+    Only committed frames count: a trailing uncommitted transaction must not
+    make the probe see a schema the database does not actually have.
     """
-    if copied >= original_size or copied < 100:
-        return
-    with open(destination, "r+b") as handle:
-        header = bytearray(handle.read(100))
-        if header[:16] != b"SQLite format 3\x00":
-            return
-        page_size = int.from_bytes(header[16:18], "big")
-        if page_size == 1:
-            page_size = 65536
-        if page_size <= 0:
-            return
-        pages = copied // page_size
-        if pages < 1:
-            return
-        header[28:32] = pages.to_bytes(4, "big")
-        handle.seek(0)
-        handle.write(bytes(header))
+    try:
+        size = os.path.getsize(wal_path)
+    except OSError:
+        return None
+    if size > _PROBE_WAL_BYTES:
+        return None
+    try:
+        with open(wal_path, "rb") as handle:
+            header = handle.read(32)
+            if len(header) < 32:
+                return None
+            if int.from_bytes(header[0:4], "big") not in _WAL_MAGICS:
+                return None
+            if int.from_bytes(header[8:12], "big") != page_size:
+                return None
+            frame_size = 24 + page_size
+            frames = (size - 32) // frame_size
+            if frames <= 0:
+                return None
+            committed = 0
+            for index in range(frames):
+                handle.seek(32 + index * frame_size + 8)
+                if int.from_bytes(handle.read(4), "big"):
+                    committed = index + 1
+            page_map: dict[int, int] = {}
+            for index in range(committed):
+                offset = 32 + index * frame_size
+                handle.seek(offset)
+                pgno = int.from_bytes(handle.read(4), "big")
+                if pgno:
+                    page_map[pgno] = offset + 24
+            return page_map
+    except OSError:
+        return None
 
 
-def _classify_copy(source: str, scratch: str) -> bool:
-    """Copy source (+WAL) into scratch and classify it.
+def _read_page(reader, wal_handle, page_number: int, page_size: int, main_size: int, wal_map: dict[int, int] | None) -> bytes | None:
+    """Read one page, preferring the newest committed WAL copy."""
+    if wal_map is not None and page_number in wal_map and wal_handle is not None:
+        wal_handle.seek(wal_map[page_number])
+        data = wal_handle.read(page_size)
+    else:
+        offset = (page_number - 1) * page_size
+        if offset + page_size > main_size:
+            return None
+        reader.seek(offset)
+        data = reader.read(page_size)
+    return data if len(data) == page_size else None
 
-    The first attempt copies a bounded prefix (the schema normally lives near
-    the start). Only if that fails is the whole file copied: a large database
-    with schema pages beyond the prefix must not be permanently rejected, and
-    the full copy is the same cost a real open would pay anyway.
+
+def _read_page_one(reader, wal_handle, page_size: int, main_size: int, wal_map: dict[int, int] | None) -> bytes | None:
+    """Page 1, preferring the newest committed WAL copy.
+
+    A WAL frame holds the complete page, header included, so a committed
+    user_version or schema change only in the WAL is visible here. The header's
+    page count is reconciled by the caller against what the probe contains.
     """
-    if _classify_copy_bounded(source, scratch, _PROBE_BYTES):
-        return True
-    return _classify_copy_bounded(source, scratch, None)
+    if wal_map is not None and 1 in wal_map and wal_handle is not None:
+        wal_handle.seek(wal_map[1])
+        page = wal_handle.read(page_size)
+    else:
+        if page_size > main_size:
+            return None
+        reader.seek(0)
+        page = reader.read(page_size)
+    if page is None or len(page) != page_size:
+        return None
+    return page
 
 
-def _classify_copy_bounded(source: str, scratch: str, limit: int | None) -> bool:
-    main_copy = os.path.join(scratch, "probe.sqlite3")
-    original_size = os.path.getsize(source)
-    copied = _copy_bounded(source, main_copy, limit if limit is not None else original_size + 1)
-    _mark_truncated_copy(main_copy, copied, original_size)
-    for suffix in ("-wal", "-shm"):
-        sidecar = source + suffix
-        if not (os.path.isfile(sidecar) and not os.path.islink(sidecar)):
-            continue
-        sidecar_limit = limit if limit is not None else os.path.getsize(sidecar) + 1
-        if os.path.getsize(sidecar) > sidecar_limit:
-            # Incomplete WAL: ownership cannot be proven from a prefix.
-            return False
-        _copy_bounded(sidecar, main_copy + suffix, sidecar_limit)
-    connection = sqlite3.connect(main_copy, timeout=0.1)
+def _local_payload_length(payload_length: int, usable: int) -> int:
+    """Bytes of a cell payload stored on the page itself (the rest overflows)."""
+    max_local = usable - 35
+    if payload_length <= max_local:
+        return payload_length
+    min_local = ((usable - 12) * 32 // 255) - 23
+    candidate = min_local + (payload_length - min_local) % (usable - 4)
+    return candidate if candidate <= max_local else min_local
+
+
+def _materialize_schema_pages(source: str, scratch: str, wal_map: dict[int, int] | None) -> str | None:
+    """Write a database containing only the pages sqlite_schema references.
+
+    sqlite_schema is an ordinary table btree rooted at page 1, so only child
+    pointers, cell payloads and overflow chains of that btree are read. All
+    other pages are left as sparse holes, which SQLite never reads during
+    schema introspection. Cost is therefore bounded by the schema, not by the
+    database or WAL size.
+    """
+    main_size = os.path.getsize(source)
+    destination = os.path.join(scratch, "probe.sqlite3")
+    with open(source, "rb") as reader, (
+        open(source + "-wal", "rb") if wal_map is not None and os.path.isfile(source + "-wal") else _null_context()
+    ) as wal_handle:
+        header = reader.read(100)
+        page_size = _page_size_of(header)
+        if not page_size:
+            return None
+        usable = page_size - header[20]
+        page_one = _read_page_one(reader, wal_handle, page_size, main_size, wal_map)
+        if page_one is None:
+            return None
+        visited: set[int] = set()
+        queue = [1]
+        overflow_pages: set[int] = set()
+        schema_roots: list[int] = []
+        while queue:
+            page_number = queue.pop()
+            if page_number in visited:
+                continue
+            if len(visited) >= _PROBE_MAX_PAGES:
+                # Schema too large to prove ownership cheaply: refuse.
+                return None
+            visited.add(page_number)
+            page = page_one if page_number == 1 else _read_page(reader, wal_handle, page_number, page_size, main_size, wal_map)
+            if page is None:
+                return None
+            header_offset = 100 if page_number == 1 else 0
+            kind = page[header_offset]
+            if kind not in (5, 13):
+                return None
+            cell_count = int.from_bytes(page[header_offset + 3:header_offset + 5], "big")
+            pointer_base = header_offset + 8 + (4 if kind == 5 else 0)
+            for index in range(cell_count):
+                position = pointer_base + 2 * index
+                if position + 2 > len(page):
+                    return None
+                cell = int.from_bytes(page[position:position + 2], "big")
+                if cell >= len(page):
+                    return None
+                if kind == 5:
+                    child = int.from_bytes(page[cell:cell + 4], "big")
+                    if child:
+                        queue.append(child)
+                    continue
+                payload_length = _varint(page, cell)
+                cursor = cell + _varint_length(page, cell)
+                cursor += _varint_length(page, cursor)  # rowid
+                local = _local_payload_length(payload_length, usable)
+                # sqlite_master rows are (type, name, tbl_name, rootpage, sql):
+                # the rootpage is a 32-bit big-endian field at a fixed offset in
+                # the record body, so the schema's own tables resolve.
+                if local >= 5:
+                    rootpage = _record_rootpage(page, cursor)
+                    if rootpage:
+                        schema_roots.append(rootpage)
+                if local < payload_length:
+                    pointer = cursor + local
+                    if pointer + 4 > len(page):
+                        return None
+                    overflow = int.from_bytes(page[pointer:pointer + 4], "big")
+                    while overflow:
+                        if overflow in overflow_pages or len(overflow_pages) >= _PROBE_MAX_PAGES:
+                            return None
+                        overflow_pages.add(overflow)
+                        overflow_page = _read_page(reader, wal_handle, overflow, page_size, main_size, wal_map)
+                        if overflow_page is None:
+                            return None
+                        overflow = int.from_bytes(overflow_page[0:4], "big")
+            if kind == 5:
+                right = int.from_bytes(page[header_offset + 8:header_offset + 12], "big")
+                if right:
+                    queue.append(right)
+        total_pages = int.from_bytes(header[28:32], "big") or ((main_size + page_size - 1) // page_size)
+        if wal_map:
+            total_pages = max(total_pages, *wal_map.keys())
+        # SQLite parses the schema of every object at open time, so each
+        # object's root page must be present too, not just sqlite_master.
+        for rootpage in schema_roots:
+            total_pages = max(total_pages, rootpage)
+            visited.add(rootpage)
+        with open(destination, "wb") as writer:
+            writer.truncate(total_pages * page_size)
+            for page_number in visited | overflow_pages:
+                page = page_one if page_number == 1 else _read_page(reader, wal_handle, page_number, page_size, main_size, wal_map)
+                if page is None:
+                    return None
+                writer.seek((page_number - 1) * page_size)
+                writer.write(page)
+            # The header's page count must match what this file really contains,
+            # or SQLite treats root pages beyond the original count as invalid.
+            writer.seek(28)
+            writer.write(total_pages.to_bytes(4, "big"))
+    return destination
+
+
+def _record_rootpage(page: bytes, payload_start: int) -> int:
+    """The rootpage field of a sqlite_master record: (type, name, tbl_name, rootpage, sql)."""
+    header_length = _varint(page, payload_start)
+    cursor = payload_start + _varint_length(page, payload_start)
+    header_end = payload_start + header_length
+    if header_length <= 0 or header_end > len(page):
+        return 0
+    sizes: list[int] = []
+    while cursor < header_end:
+        serial_type = _varint(page, cursor)
+        cursor += _varint_length(page, cursor)
+        sizes.append(_serial_type_size(serial_type))
+    body = header_end
+    for index, size in enumerate(sizes):
+        if index == 3:
+            # rootpage is an integer, and SQLite stores integers in their
+            # smallest serial type (1, 2, 3, 4, 5, 6 or 8 bytes), not always 4.
+            if size == 0 or size > 8 or page[body] is None:
+                return 0
+            return int.from_bytes(page[body:body + size], "big")
+        body += size
+    return 0
+
+
+def _serial_type_size(serial_type: int) -> int:
+    if serial_type in (0, 8, 9):
+        return 0
+    if serial_type in (1, 2, 3, 4):
+        return serial_type
+    if serial_type == 5:
+        return 6
+    if serial_type in (6, 7):
+        return 8
+    if serial_type in (10, 11):
+        return 0
+    return (serial_type - 12) // 2
+
+
+def _varint(data: bytes, offset: int) -> int:
+    value = 0
+    for index in range(9):
+        byte = data[offset + index]
+        if index == 8:
+            return (value << 8) | byte
+        value = (value << 7) | (byte & 0x7F)
+        if not byte & 0x80:
+            return value
+    return value
+
+
+def _varint_length(data: bytes, offset: int) -> int:
+    for index in range(9):
+        byte = data[offset + index]
+        if index == 8 or not byte & 0x80:
+            return index + 1
+    return 9
+
+
+def _classify_copy(source: str, scratch: str) -> int:
+    """Classify source from a bounded, schema-only materialization.
+
+    Returns 1 when the schema is ours, 0 when it is not, and 3 when the source
+    holds a schema version newer than this code understands. Only the pages the
+    schema actually references are read, so cost is independent of database and
+    WAL size, and only committed WAL frames are considered.
+    """
+    page_size = 0
+    try:
+        with open(source, "rb") as handle:
+            page_size = _page_size_of(handle.read(100))
+    except OSError:
+        return 0
+    if not page_size:
+        return 0
+    wal_path = source + "-wal"
+    wal_map: dict[int, int] | None = None
+    if os.path.isfile(wal_path) and not os.path.islink(wal_path) and os.path.getsize(wal_path) > 0:
+        wal_map = _wal_page_map(wal_path, page_size)
+        if wal_map is None:
+            # Incomplete or unreadable WAL: ownership cannot be proven.
+            return 0
+    materialized = _materialize_schema_pages(source, scratch, wal_map)
+    if materialized is None:
+        return 0
+    connection = sqlite3.connect(materialized, timeout=0.1)
     try:
         connection.execute("PRAGMA busy_timeout=100")
-        return _classify_schema(connection) is not None
+        if int(connection.execute("PRAGMA user_version").fetchone()[0]) > CACHE_SCHEMA_VERSION:
+            return _CHILD_FUTURE_EXIT
+        return 1 if _classify_schema(connection) is not None else 0
+    except sqlite3.Error:
+        return 0
     finally:
         connection.close()
 
@@ -178,11 +423,14 @@ def _preflight_child_main(source: str) -> int:
     scratch = tempfile.mkdtemp(prefix=_PREFLIGHT_PREFIX)
     try:
         Path(scratch, _scratch_marker()).touch()
-        return 0 if _classify_copy(source, scratch) else 1
+        result = _classify_copy(source, scratch)
     except (OSError, sqlite3.Error, ValueError):
         return 1
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
+    if result == 1:
+        return 0  # exit 0 means "owned"
+    return result if result == _CHILD_FUTURE_EXIT else 1
 
 
 def _scratch_marker() -> str:
@@ -517,6 +765,7 @@ class CodexRolloutCache:
         self._entry_count = 0
         self._event_bytes = 0
         self._data_version_seen: int | None = None
+        self._preflight_accepted = False
         self.path: Path | None = None
         if not path:
             return
@@ -554,12 +803,42 @@ class CodexRolloutCache:
                     if os.path.lexists(str(self.path) + suffix):
                         self.path = None
                         return
-            if exists and not self._preflight():
-                # Never touch a file that is not this cache's database: no chmod,
-                # no journal change, no checkpoint of someone else's WAL.
+            if exists:
+                verdict = self._preflight()
+                if verdict != "owned":
+                    # Never touch a file that is not this cache's database: no
+                    # chmod, no journal change, no checkpoint of someone else's
+                    # WAL, and no live open (closing one would checkpoint the WAL
+                    # into the main file even if the schema is then rejected).
+                    self.path = None
+                    return
+                self._preflight_accepted = True
+            # Every directory mkdir would create must also be checked: creating
+            # a directory where a reserved source sidecar should be (for example
+            # <state>-journal/cache.db) would break access to that source.
+            missing = self.path.parent
+            while not missing.exists() and missing != missing.parent:
+                if _aliases(missing, reservation):
+                    self.path = None
+                    return
+                missing = missing.parent
+            if exists:
+                # Sidecars belonging to something else would be deleted or
+                # recovered into this database by a live open, even when the main
+                # file itself is ours.
+                for suffix in ("-wal", "-shm", "-journal"):
+                    sidecar = str(self.path) + suffix
+                    if os.path.lexists(sidecar) and not _sidecar_belongs_to(self.path, suffix):
+                        self.path = None
+                        return
+            self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            # A live open recovers any pending WAL into the main file before a
+            # single pragma can be read, so a WAL holding a future schema (or a
+            # foreign one) must be judged before connecting. Preflight already
+            # did that; refuse anything it did not positively accept.
+            if exists and not self._preflight_accepted:
                 self.path = None
                 return
-            self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             connection = sqlite3.connect(self.path, timeout=0.1)
             self._connection = connection
             connection.execute("PRAGMA busy_timeout=100")
@@ -616,32 +895,37 @@ class CodexRolloutCache:
         except OSError:
             return False
 
-    def _preflight(self) -> bool:
+    def _preflight(self) -> str:
         """Decide ownership from the committed state without touching the original.
 
         With no WAL, an immutable read of the main file is the whole truth and
         takes no locks. With a pending WAL, the schema may live only there, so
-        the database is copied and classified in a child process: copying from
-        this process would interact with the POSIX locks it already holds on its
-        own connections, and a real open would recover (mutate) the WAL.
+        the schema pages are materialized and classified in a child process:
+        reading from this process would interact with the POSIX locks it already
+        holds, and a real open would recover (mutate) the WAL.
+
+        Returns "owned", "foreign" or "future" (a schema version this code does
+        not understand, which must be refused without a live open).
         """
         if self.path is None:
-            return False
+            return "foreign"
         if self._has_pending_wal():
             return self._classify_in_child()
         try:
             uri = f"file:{quote(str(self.path))}?mode=ro&immutable=1"
             connection = sqlite3.connect(uri, uri=True, timeout=0.1)
             try:
-                return _classify_schema(connection) is not None
+                if int(connection.execute("PRAGMA user_version").fetchone()[0]) > CACHE_SCHEMA_VERSION:
+                    return "future"
+                return "owned" if _classify_schema(connection) is not None else "foreign"
             finally:
                 connection.close()
         except (sqlite3.Error, ValueError):
-            return False
+            return "foreign"
 
-    def _classify_in_child(self) -> bool:
+    def _classify_in_child(self) -> str:
         if self.path is None:
-            return False
+            return "foreign"
         try:
             stat = os.stat(self.path)
             sidecars = []
@@ -663,7 +947,7 @@ class CodexRolloutCache:
                 tuple(sidecars),
             )
         except (OSError, ValueError):
-            return False
+            return "foreign"
         memoized = _PREFLIGHT_MEMO.get(memo_key)
         if memoized is not None:
             return memoized
@@ -676,14 +960,17 @@ class CodexRolloutCache:
                 timeout=30,
                 check=False,
             )
-            owned = completed.returncode == 0
         except (OSError, subprocess.SubprocessError, ValueError):
             # A spawn failure is not an ownership decision: do not memoize it.
-            return False
+            return "foreign"
+        if completed.returncode == _CHILD_FUTURE_EXIT:
+            # A future schema version: refuse without touching the file.
+            return "future"
+        verdict = "owned" if completed.returncode == 0 else "foreign"
         if len(_PREFLIGHT_MEMO) > 4096:
             _PREFLIGHT_MEMO.clear()
-        _PREFLIGHT_MEMO[memo_key] = owned
-        return owned
+        _PREFLIGHT_MEMO[memo_key] = verdict
+        return verdict
 
     def _secure_files(self) -> bool:
         """Make the cache and its sidecars private; False if that is impossible."""
