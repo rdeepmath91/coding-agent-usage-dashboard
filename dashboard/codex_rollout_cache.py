@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -77,17 +78,79 @@ _TZ_SAMPLE_STEP = 30 * 24 * 60 * 60
 _TZ_SAMPLE_COUNT = 36
 _PREFLIGHT_MEMO: dict[tuple, bool] = {}
 _PREFLIGHT_PREFIX = "codex-cache-preflight-"
+# Bound the schema probe: sqlite_master and the first table pages live near the
+# start, so preflight cost must not scale with the size of the cache.
+_PROBE_BYTES = 8 * 1024 * 1024
+# The child is started with an absolute path to this file and inserts the package
+# root itself, so it works when the dashboard runs outside the repository.
+_CHILD_BOOTSTRAP = (
+    "import sys; sys.path.insert(0, sys.argv[1]); "
+    "from dashboard import codex_rollout_cache as m; "
+    "sys.exit(m._preflight_child_main(sys.argv[2]))"
+)
 _timezone_cache: dict[tuple, str] = {}
 
 
+def _copy_bounded(source: str, destination: str) -> int:
+    """Copy at most the schema-bearing pages; return the copied byte count.
+
+    The schema (sqlite_master) lives near the start of the database, so a bounded
+    prefix is enough to classify ownership without copying gigabytes on every
+    open.
+    """
+    limit = _PROBE_BYTES
+    copied = 0
+    with open(source, "rb") as reader, open(destination, "wb") as writer:
+        remaining = limit
+        while remaining > 0:
+            chunk = reader.read(min(remaining, 1 << 20))
+            if not chunk:
+                break
+            writer.write(chunk)
+            copied += len(chunk)
+            remaining -= len(chunk)
+    return copied
+
+
+def _mark_truncated_copy(destination: str, copied: int, original_size: int) -> None:
+    """Make a truncated copy self-consistent for SQLite's header check.
+
+    The header keeps the original page count, so a short file reads as
+    "malformed". Rewriting the in-header database size to the pages actually
+    copied leaves a valid (if incomplete) database whose early pages, including
+    the schema, are intact.
+    """
+    if copied >= original_size or copied < 100:
+        return
+    with open(destination, "r+b") as handle:
+        header = bytearray(handle.read(100))
+        if header[:16] != b"SQLite format 3\x00":
+            return
+        page_size = int.from_bytes(header[16:18], "big")
+        if page_size == 1:
+            page_size = 65536
+        if page_size <= 0:
+            return
+        pages = copied // page_size
+        if pages < 1:
+            return
+        header[28:32] = pages.to_bytes(4, "big")
+        handle.seek(0)
+        handle.write(bytes(header))
+
+
 def _classify_copy(source: str, scratch: str) -> bool:
-    """Copy source (+WAL) into scratch and classify the copy. Runs in a child."""
+    """Copy a bounded view of source (+WAL) into scratch and classify it."""
     main_copy = os.path.join(scratch, "probe.sqlite3")
-    shutil.copyfile(source, main_copy)
+    original_size = os.path.getsize(source)
+    copied = _copy_bounded(source, main_copy)
+    _mark_truncated_copy(main_copy, copied, original_size)
     for suffix in ("-wal", "-shm"):
         sidecar = source + suffix
+        # The WAL can be large too; only the frames near the start matter for
+        # schema, and SQLite ignores an incomplete trailing frame.
         if os.path.isfile(sidecar) and not os.path.islink(sidecar):
-            shutil.copyfile(sidecar, main_copy + suffix)
+            _copy_bounded(sidecar, main_copy + suffix)
     connection = sqlite3.connect(main_copy, timeout=0.1)
     try:
         connection.execute("PRAGMA busy_timeout=100")
@@ -99,6 +162,7 @@ def _classify_copy(source: str, scratch: str) -> bool:
 def _preflight_child_main(source: str) -> int:
     scratch = tempfile.mkdtemp(prefix=_PREFLIGHT_PREFIX)
     try:
+        Path(scratch, _scratch_marker()).touch()
         return 0 if _classify_copy(source, scratch) else 1
     except (OSError, sqlite3.Error, ValueError):
         return 1
@@ -106,8 +170,29 @@ def _preflight_child_main(source: str) -> int:
         shutil.rmtree(scratch, ignore_errors=True)
 
 
+def _scratch_marker() -> str:
+    """A file name only this application writes into its preflight scratch dirs."""
+    return ".codex-rollout-cache-preflight"
+
+
+def _remove_owned_scratch(candidate: str) -> None:
+    """Remove candidate only if it is provably this application's scratch dir.
+
+    A name prefix is not ownership: another program's directory can share it.
+    The marker file, written only by the preflight child, is the proof.
+    """
+    try:
+        if not os.path.isdir(candidate) or os.path.islink(candidate):
+            return
+        if not os.path.isfile(os.path.join(candidate, _scratch_marker())):
+            return
+        shutil.rmtree(candidate, ignore_errors=True)
+    except OSError:
+        return
+
+
 def _sweep_stale_preflight_dirs() -> None:
-    """Remove preflight scratch dirs left behind when a worker was killed."""
+    """Remove marker-verified preflight scratch dirs left by killed workers."""
     root = tempfile.gettempdir()
     cutoff = time.time() - 3600
     try:
@@ -119,10 +204,11 @@ def _sweep_stale_preflight_dirs() -> None:
             continue
         candidate = os.path.join(root, name)
         try:
-            if os.path.isdir(candidate) and os.lstat(candidate).st_mtime < cutoff:
-                shutil.rmtree(candidate, ignore_errors=True)
+            if os.lstat(candidate).st_mtime >= cutoff:
+                continue
         except OSError:
             continue
+        _remove_owned_scratch(candidate)
 
 
 def _timezone_fingerprint() -> str:
@@ -242,23 +328,29 @@ def _index_shape(connection: sqlite3.Connection, index_name: str, index_column: 
     return seqno == 0 and name == index_column and desc == 0 and str(coll).upper() == "BINARY"
 
 
-_FORBIDDEN_DDL_TOKENS = (" check", " references", " collate", " unique", "without rowid", "strict")
+_FORBIDDEN_DDL_TOKENS = frozenset({"check", "references", "collate", "unique", "strict", "conflict"})
 
 
 def _table_ddl_is_plain(connection: sqlite3.Connection) -> bool:
-    """Reject constraints that PRAGMA introspection cannot see (CHECK, REFERENCES...).
+    """Reject constraints that PRAGMA introspection cannot see.
 
-    The table text is normalized (lowercase, collapsed whitespace) so formatting
-    differences from any SQLite writer do not matter; our own schema contains
-    none of these tokens.
+    CHECK and REFERENCES clauses are stored only in the table text, and their
+    spelling is free-form (",CHECK(x)" or ",FOREIGN KEY(y)REFERENCES z"), so the
+    text is normalized to word tokens rather than matched as substrings. Our own
+    schema contains none of the forbidden keywords.
     """
     row = connection.execute(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (_TABLE,)
     ).fetchone()
     if row is None or not isinstance(row[0], str):
         return False
-    normalized = " ".join(row[0].lower().split())
-    return not any(token in normalized for token in _FORBIDDEN_DDL_TOKENS)
+    tokens = set(re.findall(r"[a-z_]+", row[0].lower()))
+    if tokens & _FORBIDDEN_DDL_TOKENS:
+        return False
+    if "without" in tokens and "rowid" in tokens:
+        return False
+    foreign_keys = connection.execute(f"PRAGMA foreign_key_list({_TABLE})").fetchall()
+    return not foreign_keys
 
 
 def _classify_schema(connection: sqlite3.Connection) -> str | None:
@@ -428,6 +520,10 @@ class CodexRolloutCache:
                 # no journal change, no checkpoint of someone else's WAL.
                 self.path = None
                 return
+            if exists and not self._version_supported():
+                # A future schema is someone else's file: refuse before any chmod.
+                self.path = None
+                return
             self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             connection = sqlite3.connect(self.path, timeout=0.1)
             self._connection = connection
@@ -472,6 +568,21 @@ class CodexRolloutCache:
         except (OSError, sqlite3.Error, ValueError):
             self._disable()
 
+    def _version_supported(self) -> bool:
+        """Read user_version without changing anything (immutable, no locks)."""
+        if self.path is None:
+            return False
+        try:
+            uri = f"file:{quote(str(self.path))}?mode=ro&immutable=1"
+            connection = sqlite3.connect(uri, uri=True, timeout=0.1)
+            try:
+                version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            finally:
+                connection.close()
+        except (sqlite3.Error, ValueError):
+            return False
+        return version <= CACHE_SCHEMA_VERSION
+
     def _has_pending_wal(self) -> bool:
         if self.path is None:
             return False
@@ -508,7 +619,24 @@ class CodexRolloutCache:
             return False
         try:
             stat = os.stat(self.path)
-            memo_key = (str(self.path), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+            sidecars = []
+            for suffix in ("-wal", "-shm"):
+                try:
+                    sidecar_stat = os.stat(str(self.path) + suffix)
+                except OSError:
+                    sidecars.append((suffix, None, None, None))
+                else:
+                    sidecars.append((suffix, sidecar_stat.st_size, sidecar_stat.st_mtime_ns, sidecar_stat.st_ino))
+            # Sidecar state is part of the memo key: a WAL that grows or is
+            # replaced changes what the committed state contains.
+            memo_key = (
+                str(self.path),
+                stat.st_dev,
+                stat.st_ino,
+                stat.st_size,
+                stat.st_mtime_ns,
+                tuple(sidecars),
+            )
         except (OSError, ValueError):
             return False
         memoized = _PREFLIGHT_MEMO.get(memo_key)
@@ -517,7 +645,7 @@ class CodexRolloutCache:
         _sweep_stale_preflight_dirs()
         try:
             completed = subprocess.run(
-                [sys.executable, "-m", "dashboard.codex_rollout_cache", "--preflight", str(self.path)],
+                [sys.executable, "-c", _CHILD_BOOTSTRAP, str(Path(__file__).resolve().parent.parent), str(self.path)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=30,
@@ -525,6 +653,7 @@ class CodexRolloutCache:
             )
             owned = completed.returncode == 0
         except (OSError, subprocess.SubprocessError, ValueError):
+            # A spawn failure is not an ownership decision: do not memoize it.
             return False
         if len(_PREFLIGHT_MEMO) > 4096:
             _PREFLIGHT_MEMO.clear()
@@ -910,7 +1039,12 @@ class CodexRolloutCache:
                 self._delete(cache_key)
             elif now_ns - cached_at < CACHE_ENTRY_TTL_SECONDS * 1_000_000_000:
                 payload = cached[5]
-                if not isinstance(payload, str) or len(payload) > MAX_EVENT_CACHE_BYTES:
+                # The cap is on encoded bytes: multi-byte text can be far larger
+                # on disk and in memory than its character count suggests.
+                if (
+                    not isinstance(payload, str)
+                    or len(payload.encode("utf-8", "surrogatepass")) > MAX_EVENT_CACHE_BYTES
+                ):
                     # A tampered or corrupt row must not be decoded past the cap.
                     self._delete(cache_key)
                 else:

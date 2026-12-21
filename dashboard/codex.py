@@ -542,18 +542,22 @@ def codex_records(
                 rows = _fetch_rows_without_preview(conn, where, qparams)
             else:
                 raise
+        # Every rollout the dashboard could read, not just the range-selected rows:
+        # a cache-path override must never overwrite any of them. Read before the
+        # connection closes.
+        all_rollout_paths = _all_rollout_paths()
     finally:
         conn.close()
 
-    try:
-        all_rollout_paths = _all_rollout_paths()
-    except sqlite3.Error:
-        all_rollout_paths = []
-
     records: list[dict] = []
-    # Reserve every source rollout, not just the range-selected rows: a cache-path
-    # override must never overwrite a rollout the dashboard could read.
-    reserved = all_rollout_paths + [row["rollout_path"] for row in rows if row["rollout_path"]]
+    # The state database and its SQLite sidecars are sources too: a cache sidecar
+    # aliasing them would corrupt the database the dashboard reads.
+    reserved = (
+        all_rollout_paths
+        + [row["rollout_path"] for row in rows if row["rollout_path"]]
+        + [config.CODEX_STATE_PATH]
+        + [f"{config.CODEX_STATE_PATH}{suffix}" for suffix in ("-wal", "-shm", "-journal")]
+    )
     with CodexRolloutCache(config.CODEX_ROLLOUT_CACHE_PATH, reserved_paths=reserved) as rollout_cache:
         for row in rows:
             events = _iter_codex_usage_events(row["rollout_path"], cache=rollout_cache)
