@@ -126,6 +126,30 @@ def _wal_checksum(data: bytes, magic: int) -> tuple[int, int]:
     return total, total2
 
 
+_ZERO_SCAN_LIMIT_BYTES = 4 * 1024 * 1024
+
+
+def _zero_padding(sidecar: Path, offset: int) -> bool:
+    """Whether everything after offset is zero, bounded for a huge journal.
+
+    A cleared PERSIST journal is zero padding; SQLite never writes a cleared
+    header in front of records. The scan is bounded so an implausibly large
+    all-zero file cannot exhaust the loader's time budget.
+    """
+    try:
+        size = os.lstat(sidecar).st_size
+        if size - offset > _ZERO_SCAN_LIMIT_BYTES:
+            return False
+        with open(sidecar, "rb") as handle:
+            handle.seek(offset)
+            while chunk := handle.read(65536):
+                if chunk.count(0) != len(chunk):
+                    return False
+    except OSError:
+        return False
+    return True
+
+
 def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
     """Whether an existing sidecar could belong to this database.
 
@@ -195,33 +219,24 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
         # accepted only when the whole header is structurally possible: a
         # bare magic (or a zero prefix followed by arbitrary data) is not a
         # journal, and SQLite would delete the file on the next open.
+        magic = head[:8] == _ROLLBACK_JOURNAL_MAGIC
+        cleared = head == b"\x00" * len(head)
+        if cleared:
+            # A clean PERSIST leftover: its whole header is zero, and
+            # journal_size_limit can truncate it below a full header. The rest
+            # of the file must be zero padding too, or it is not a journal.
+            return _zero_padding(sidecar, len(head))
         if len(head) < 28:
             return False
         original_pages = int.from_bytes(head[16:20], "big")
         sector_size = int.from_bytes(head[20:24], "big")
         page_size = int.from_bytes(head[24:28], "big")
-        magic = head[:8] == _ROLLBACK_JOURNAL_MAGIC
         # PERSIST mode clears the header instead of deleting the file, and an
         # interrupted transaction can leave it partially written: the first
         # three fields zero, the rest populated.
         persist = head[:12] == b"\x00" * 12
         if not magic and not persist:
             return False
-        if persist and head[12:28] == b"\x00" * 16:
-            # A fully cleared header (a clean PERSIST leftover): no records are
-            # declared, so nothing can be recovered from it. Its size is not
-            # meaningful either (journal_size_limit truncates it), but the rest
-            # of the file must be zero padding: arbitrary content behind a zero
-            # header is not a journal, and SQLite would delete it.
-            try:
-                with open(sidecar, "rb") as handle:
-                    handle.seek(len(head))
-                    while chunk := handle.read(65536):
-                        if chunk.count(0) != len(chunk):
-                            return False
-            except OSError:
-                return False
-            return True
         if (
             original_pages <= 0
             or sector_size not in _SECTOR_SIZES
@@ -450,8 +465,14 @@ def _classify_copy(source: str, scratch: str) -> int:
     # opens the database: even a read-only SQLite open can overwrite an
     # unrelated -shm/-wal and delete a -journal.
     for suffix in ("-wal", "-shm", "-journal"):
-        if os.path.lexists(source + suffix) and not _sidecar_belongs_to(Path(source), suffix):
-            return 0
+        if os.path.lexists(source + suffix):
+            try:
+                belongs = _sidecar_belongs_to(Path(source), suffix)
+            except OSError:
+                # An unreadable sidecar is not a verdict about the database.
+                return _CHILD_INDETERMINATE_EXIT
+            if not belongs:
+                return 0
     # An immutable read ignores any WAL or journal and creates no sidecar
     # files, so a cleanly closed database is classified without SQLite
     # touching anything. A journal may still be hot, though: it is never
@@ -1003,7 +1024,9 @@ class CodexRolloutCache:
                     # reach the read-write open below (whose close checkpoints
                     # it into the main file).
                     guard_version = int(guard.execute("PRAGMA user_version").fetchone()[0])
-                    if guard_version > CACHE_SCHEMA_VERSION or _classify_schema(guard) not in ("current", "legacy", "empty"):
+                    guard_kind = _classify_schema(guard)
+                    paired = guard_kind == "current" or guard_kind == "empty" or (guard_kind == "legacy" and guard_version < CACHE_SCHEMA_VERSION)
+                    if guard_version > CACHE_SCHEMA_VERSION or not paired:
                         guard.close()
                         guard = None
                         self.path = None
@@ -1060,6 +1083,13 @@ class CodexRolloutCache:
                 # mode change.
                 self._disable()
                 return
+            # Migration writes usage payloads, so its targets are made private
+            # first: a later refusal must not leave them committed into a
+            # world-readable WAL. This only tightens permissions (no schema
+            # change), and the privacy pass runs again after every check.
+            if not self._secure_files():
+                self._disable()
+                return
             # The guard stays held through the migration: it is what keeps a
             # concurrent commit from being checkpointed into the main file
             # while this connection is still writing. It is released once the
@@ -1076,9 +1106,8 @@ class CodexRolloutCache:
             if not _size_metadata_valid(connection):
                 self._disable()
                 return
-            # Everything is verified: only now change permissions. The migration
-            # ran before this point, so a failure here cannot leave a migrated
-            # but refused cache behind.
+            # Everything is verified: only now change permissions again (the
+            # migration may have created a WAL).
             if not self._secure_files():
                 self._disable()
                 return
@@ -1220,7 +1249,10 @@ class CodexRolloutCache:
                 # foreign database in the original would modify it.
                 version = int(connection.execute("PRAGMA user_version").fetchone()[0])
                 kind = _classify_schema(connection) if version <= CACHE_SCHEMA_VERSION else None
-                owned = kind in ("current", "legacy")
+                # The live initializer applies the same pairing: a v2 mark on a
+                # legacy/empty table is refused there, so it must not be
+                # recovered here (recovery would truncate a refused database).
+                owned = kind == "current" or (kind == "legacy" and version < CACHE_SCHEMA_VERSION)
                 if owned and kind == "current":
                     # Its own size metadata must be valid too, or the live
                     # open would reject it after recovering the original. Only
@@ -1315,6 +1347,9 @@ class CodexRolloutCache:
         if completed.returncode == _CHILD_INDETERMINATE_EXIT:
             # The child could not decide (an I/O error, a lock): refusing now is
             # right, but remembering it would make the failure permanent.
+            return "foreign"
+        if completed.returncode < 0:
+            # Killed by a signal: no decision was made.
             return "foreign"
         verdict = "owned" if completed.returncode == 0 else "foreign"
         if len(_PREFLIGHT_MEMO) > 4096:
@@ -1425,7 +1460,7 @@ class CodexRolloutCache:
                     # interrupted migration could not be recovered.
                     batch = connection.execute(
                         f"SELECT rowid, length(CAST(events_json AS BLOB)) FROM {_TABLE} "
-                        f"WHERE events_bytes = 0 AND length(events_json) > 0 "
+                        f"WHERE events_bytes = 0 AND length(CAST(events_json AS BLOB)) > 0 "
                         f"ORDER BY rowid LIMIT 128"
                     ).fetchall()
                     batch = _fit_batch(batch, _RECOVERY_COPY_LIMIT_BYTES // 3)
