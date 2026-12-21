@@ -220,7 +220,8 @@ def _shm_header_ok(head: bytes) -> bool:
         order = "big"
     elif head[0:4] == b"\x00" * 4:
         # SQLite zeroed it (or never finished writing): a reader recreates it,
-        # but only the rest of the header being zero proves that.
+        # but the whole header region being zero is what proves that. A zero
+        # prefix followed by other content is not a wal-index.
         return head.count(0) == len(head)
     else:
         return False
@@ -233,41 +234,70 @@ def _shm_header_ok(head: bytes) -> bool:
 
 
 def _records_plausible(data: bytes, start: int, stride: int, db_pages: int) -> bool:
-    """Whether records at start, every stride bytes, all look like page records.
+    """Whether everything after start looks like SQLite page records.
 
-    At least one whole record must be present and every record that is present
-    must be plausible. SQLite can write an extra journal header mid-file and
-    can cut the last record short (journal_size_limit), so a full 28-byte
-    header at a record boundary is skipped and a truncated tail is accepted;
-    a boundary landing exactly on EOF proves nothing and is not a match.
+    Each record is a 4-byte page number followed by one page. SQLite may also
+    write an additional journal segment header at a sector boundary, preceded
+    by zero padding, and may cut the last record short (journal_size_limit).
+    At least one whole record is required; every page number must be plausible,
+    page 1 must carry the SQLite header, segment headers must be consistent
+    with the stride, and any padding must be zero. Anything else is refused.
     """
     position = start
-    seen = 0
-    while position + stride <= len(data) or position + 4 <= len(data):
-        if data[position:position + 8] == _ROLLBACK_JOURNAL_MAGIC:
-            # An additional journal segment header: skip it with its sector
-            # padding, then continue with records.
-            position += 512
+    records = 0
+    while position < len(data):
+        if position % 512 == 0 and data[position:position + 8] == _ROLLBACK_JOURNAL_MAGIC:
+            header = data[position:position + 28]
+            if len(header) < 28:
+                # Truncated segment header: acceptable only after a record.
+                return records > 0
+            sector_size = int.from_bytes(header[20:24], "big")
+            page_size = int.from_bytes(header[24:28], "big")
+            original_pages = int.from_bytes(header[16:20], "big")
+            if (
+                sector_size not in _SECTOR_SIZES
+                or page_size != stride - 8
+                or not 0 < original_pages <= db_pages + 1024
+            ):
+                return False
+            position += sector_size
             continue
+        if position + 4 > len(data):
+            # Fewer than four bytes left: a truncated tail.
+            return records > 0
         page_number = int.from_bytes(data[position:position + 4], "big")
+        if page_number == 0:
+            # Zero padding before a segment header (SQLite aligns the next
+            # header to a sector boundary): everything up to that boundary
+            # must be zero.
+            boundary = (position // 512 + 1) * 512
+            end = min(boundary, len(data))
+            if data[position:end].count(0) != end - position:
+                return False
+            if boundary >= len(data):
+                # Trailing padding: the records seen are all there is.
+                return records > 0
+            position = boundary
+            continue
+        if position + stride > len(data):
+            # The last record is cut short by journal_size_limit.
+            return records > 0 and 1 <= page_number <= db_pages + 1024
         # A record's page number never exceeds the database it belongs to
         # (with slack for pages freed since).
         if not 1 <= page_number <= db_pages + 1024:
             return False
         if page_number == 1:
             # The page number precedes the page itself: page 1 carries the
-            # SQLite header right after it (unless truncated).
+            # SQLite header right after it.
             available = data[position + 4:position + 20]
             if available and available != b"SQLite format 3\x00"[:len(available)]:
                 return False
-        seen += 1
-        if seen > 65536:
+        records += 1
+        if records > 65536:
             # More records than any supported cache: stop scanning.
             return False
         position += stride
-    # At least one record must have been seen. A final record cut short by
-    # journal_size_limit is accepted, and a bounded read judges what it saw.
-    return seen > 0
+    return records > 0
 
 
 def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
@@ -299,7 +329,7 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
         return True
     try:
         with open(sidecar, "rb") as handle:
-            head = handle.read(100)
+            head = handle.read(128)
     except OSError:
         # Unreadable is not the same as not ours: say so instead of letting a
         # transient failure look like a verdict.
@@ -803,6 +833,10 @@ def _recover_copy_in(source: str, scratch: str, signature: tuple) -> bool | None
             # reject it after recovering the original. Only a definitive answer
             # counts: an indeterminate read must not become a refusal.
             metadata = _size_metadata_valid(connection)
+            if metadata is None:
+                # An indeterminate read is not a refusal: the caller must not
+                # remember it as one.
+                return None
             owned = metadata is True
             if owned:
                 # The pending backfill must not overflow either, and a
@@ -833,7 +867,7 @@ def _stat_identity(path: str) -> tuple:
         info = os.lstat(path)
     except FileNotFoundError:
         return ()
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink)
+    return (info.st_dev, info.st_ino, info.st_size, info.st_nlink)
 
 
 def _present(path: str) -> bool:
@@ -1268,6 +1302,17 @@ class CodexRolloutCache:
                     self.path = None
                     return
             if exists:
+                try:
+                    main_info = os.lstat(self.path)
+                except OSError:
+                    self.path = None
+                    return
+                if not stat_module.S_ISREG(main_info.st_mode) or main_info.st_nlink > 1:
+                    # A hardlinked main file is shared with another name: writing
+                    # through it would modify that file too (and recovery would
+                    # rewrite it), so it is never treated as ours.
+                    self.path = None
+                    return
                 signature_at_preflight = _signature(self.path)
                 # -shm is excluded from the signature (readers update it), so
                 # its identity is bound separately: a -shm that appears or is
@@ -1626,7 +1671,9 @@ class CodexRolloutCache:
         if self._memo_negative(signature):
             return None, ()
         exit_code = self._run_child(_RECOVER_BOOTSTRAP, repr(signature))
-        if exit_code is None:
+        if exit_code is None or exit_code == _CHILD_INDETERMINATE_EXIT:
+            # Indeterminate: no verdict, so nothing is remembered and an
+            # unchanged retry can succeed.
             return None, ()
         if exit_code == 0:
             return True, signature
