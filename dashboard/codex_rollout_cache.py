@@ -83,6 +83,7 @@ _WAL_MAGICS = (0x377F0682, 0x377F0683)
 _WAL_INDEX_VERSION = 3007000
 _ROLLBACK_JOURNAL_MAGIC = b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7"
 _CHILD_FUTURE_EXIT = 3
+_CHILD_RECOVERY_EXIT = 4
 # The child is started with an absolute path to this file and inserts the package
 # root itself, so it works when the dashboard runs outside the repository.
 _CHILD_BOOTSTRAP = (
@@ -122,8 +123,14 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
         if len(head) < 32 or int.from_bytes(head[0:4], "big") not in _WAL_MAGICS:
             return False
         page_size = int.from_bytes(head[8:12], "big")
-        # The header is 32 bytes and each frame is 24 bytes plus one page.
-        return page_size >= 512 and (size - 32) % (24 + page_size) == 0
+        if page_size < 512 or page_size > 65536:
+            return False
+        # The header is 32 bytes and each frame is 24 bytes plus one page. An
+        # interrupted writer can leave a partial trailing frame, which SQLite
+        # itself ignores on recovery, so only a plausible remainder is required
+        # rather than an exact multiple.
+        remainder = (size - 32) % (24 + page_size)
+        return remainder < 24 + page_size
     if suffix == "-journal":
         # A rollback journal starts with its magic, or with zeros when the
         # header is written lazily (PERSIST mode, interrupted initialization).
@@ -136,8 +143,13 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
     version_value = int.from_bytes(version, "little")
     if version_value != _WAL_INDEX_VERSION and int.from_bytes(version, "big") != _WAL_INDEX_VERSION:
         return False
-    # szPage is a 16-bit field at offset 14, in native byte order.
+    # szPage is a 16-bit field at offset 14, in native byte order; SQLite
+    # encodes a 65536-byte page as 1. Zero is a valid index for an empty WAL.
     page_size = int.from_bytes(head[14:16], "little")
+    if page_size == 0:
+        return True
+    if page_size == 1:
+        page_size = 65536
     return page_size >= 512 and page_size <= 65536 and page_size % 512 == 0 and page_size & (page_size - 1) == 0
 
 
@@ -186,13 +198,37 @@ def _varint_length(data: bytes, offset: int) -> int:
     return 9
 
 
+def _readonly_classify(source: str, immutable: bool) -> tuple[int, bool]:
+    """Classify a database read-only. Returns (result, needs_recovery).
+
+    With immutable=True SQLite reads the main file alone, ignoring any WAL or
+    hot journal and creating no sidecar files; that is used first so a normal
+    database is classified without SQLite touching anything. Otherwise a plain
+    read-only connection is used, which sees committed WAL content and
+    recovers nothing (a hot journal makes it fail with needs_recovery).
+    """
+    uri = f"file:{quote(source)}?mode=ro" + ("&immutable=1" if immutable else "")
+    try:
+        connection = sqlite3.connect(uri, uri=True, timeout=0.1)
+    except (sqlite3.Error, ValueError):
+        return 0, False
+    try:
+        connection.execute("PRAGMA busy_timeout=100")
+        version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+        if version > CACHE_SCHEMA_VERSION:
+            return _CHILD_FUTURE_EXIT, False
+        return (1 if _classify_schema(connection) is not None else 0), False
+    except sqlite3.OperationalError as error:
+        # A hot rollback journal can only be rolled back by a read-write open.
+        return 0, "READONLY_ROLLBACK" in str(error).upper() or "recovery" in str(error).lower()
+    except (sqlite3.Error, ValueError):
+        return 0, False
+    finally:
+        connection.close()
+
+
 def _classify_copy(source: str, scratch: str) -> int:
     """Classify source using SQLite itself, in this (child) process.
-
-    A read-only connection sees the committed state including a pending WAL,
-    takes only shared locks, and never recovers or writes the WAL. serialize()
-    yields an in-memory image of that logical database, which is inspected
-    without ever touching the original's files again.
 
     Runs only in the preflight child: a raw open of a locked file in the
     lock-owning process would release its POSIX locks.
@@ -203,26 +239,23 @@ def _classify_copy(source: str, scratch: str) -> int:
     # Sidecars belonging to something else must be refused before anything
     # opens the database: even a read-only SQLite open can overwrite an
     # unrelated -shm/-wal and delete a -journal.
+    journal_hot = os.path.lexists(source + "-journal") and _sidecar_belongs_to(Path(source), "-journal")
     for suffix in ("-wal", "-shm", "-journal"):
         if os.path.lexists(source + suffix) and not _sidecar_belongs_to(Path(source), suffix):
             return 0
-    uri = f"file:{quote(source)}?mode=ro"
-    try:
-        connection = sqlite3.connect(uri, uri=True, timeout=0.1)
-    except (sqlite3.Error, ValueError):
-        return 0
-    try:
-        connection.execute("PRAGMA busy_timeout=100")
-        version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-        if version > CACHE_SCHEMA_VERSION:
-            return _CHILD_FUTURE_EXIT
-        # Classify the read-only view directly: no image copy, so memory use
-        # does not scale with the database size.
-        return 1 if _classify_schema(connection) is not None else 0
-    except (sqlite3.Error, ValueError):
-        return 0
-    finally:
-        connection.close()
+    immutable, needs_recovery = _readonly_classify(source, immutable=True)
+    if immutable == 1 and not journal_hot:
+        return immutable
+    live, needs_recovery = _readonly_classify(source, immutable=False)
+    if live == 1:
+        return live
+    if needs_recovery:
+        # A hot journal left by an interrupted write can only be rolled back by
+        # a read-write open, which would recover committed progress. Refuse
+        # here (never recovering someone else's file), but report it as a
+        # recoverable state rather than a foreign database.
+        return _CHILD_RECOVERY_EXIT
+    return live
 
 
 def _preflight_child_main(source: str) -> int:
@@ -236,7 +269,7 @@ def _preflight_child_main(source: str) -> int:
         shutil.rmtree(scratch, ignore_errors=True)
     if result == 1:
         return 0  # exit 0 means "owned"
-    return result if result == _CHILD_FUTURE_EXIT else 1
+    return result if result in (_CHILD_FUTURE_EXIT, _CHILD_RECOVERY_EXIT) else 1
 
 
 def _scratch_marker() -> str:
@@ -613,6 +646,16 @@ class CodexRolloutCache:
             if exists:
                 signature_at_preflight = _signature(self.path)
                 verdict = self._preflight()
+                if verdict == "recoverable":
+                    # Our own interrupted write left a hot journal. SQLite can
+                    # only roll it back with a read-write open, so verify with a
+                    # private copy first (the original stays untouched).
+                    recovered = self._recover_copy()
+                    if recovered is None:
+                        self.path = None
+                        return
+                    signature_at_preflight = _signature(self.path)
+                    verdict = "owned" if recovered else "foreign"
                 if verdict != "owned":
                     # Never touch a file that is not this cache's database: no
                     # chmod, no journal change, no checkpoint of someone else's
@@ -652,16 +695,14 @@ class CodexRolloutCache:
                 # recovered into the main file even in the last moments.
                 try:
                     guard = sqlite3.connect(f"file:{quote(str(self.path))}?mode=ro", uri=True, timeout=0.1)
+                    # SQLite only counts an open connection as a reader once it
+                    # has actually read, and only then does the read-write close
+                    # skip its checkpoint.
+                    guard.execute("SELECT COUNT(*) FROM sqlite_schema").fetchone()
                 except (sqlite3.Error, ValueError):
+                    if guard is not None:
+                        guard.close()
                     guard = None
-                if guard is not None:
-                    # The guard may have created -shm/-wal after the privacy
-                    # pass; make them private immediately.
-                    for suffix in ("-wal", "-shm"):
-                        try:
-                            os.chmod(str(self.path) + suffix, 0o600, follow_symlinks=False)
-                        except OSError:
-                            pass
             try:
                 connection = sqlite3.connect(self.path, timeout=0.1)
             except sqlite3.Error:
@@ -689,6 +730,10 @@ class CodexRolloutCache:
             if version > CACHE_SCHEMA_VERSION:
                 self._disable()
                 return
+            # Ownership is settled: this is our database, so no concurrent
+            # future-version commit can be recovered into it now. Release the
+            # reader (keeping it longer would block checkpoints and grow the WAL).
+            self._release_guard()
             if version < CACHE_SCHEMA_VERSION and not self._initialize_schema(connection):
                 self._disable()
                 return
@@ -742,13 +787,42 @@ class CodexRolloutCache:
             return "foreign"
         return self._classify_in_child()
 
+    def _recover_copy(self) -> bool | None:
+        """Whether a private copy of this database recovers to our schema.
+
+        Only used for this application's own cache when a hot journal blocks a
+        read-only open. SQLite rolls the journal back in a private copy, so the
+        original files are never modified; None means the check was impossible.
+        """
+        if self.path is None:
+            return None
+        scratch = tempfile.mkdtemp(prefix=_PREFLIGHT_PREFIX)
+        try:
+            Path(scratch, _scratch_marker()).touch()
+            copy = Path(scratch, "recover.sqlite3")
+            shutil.copyfile(self.path, copy)
+            for suffix in ("-wal", "-journal"):
+                sidecar = str(self.path) + suffix
+                if os.path.lexists(sidecar):
+                    shutil.copyfile(sidecar, str(copy) + suffix)
+            connection = sqlite3.connect(copy, timeout=0.1)
+            try:
+                version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+                return version <= CACHE_SCHEMA_VERSION and _classify_schema(connection) is not None
+            finally:
+                connection.close()
+        except (OSError, sqlite3.Error, ValueError):
+            return None
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+
     def _classify_in_child(self) -> str:
         if self.path is None:
             return "foreign"
         try:
             stat = os.stat(self.path)
             sidecars = []
-            for suffix in ("-wal", "-shm"):
+            for suffix in ("-wal", "-shm", "-journal"):
                 try:
                     sidecar_stat = os.stat(str(self.path) + suffix)
                 except OSError:
@@ -756,7 +830,8 @@ class CodexRolloutCache:
                 else:
                     sidecars.append((suffix, sidecar_stat.st_size, sidecar_stat.st_mtime_ns, sidecar_stat.st_ino))
             # Sidecar state is part of the memo key: a WAL that grows or is
-            # replaced changes what the committed state contains.
+            # replaced changes what the committed state contains, and a journal
+            # appearing means a recovery may be pending.
             memo_key = (
                 str(self.path),
                 stat.st_dev,
@@ -785,6 +860,10 @@ class CodexRolloutCache:
         if completed.returncode == _CHILD_FUTURE_EXIT:
             # A future schema version: refuse without touching the file.
             return "future"
+        if completed.returncode == _CHILD_RECOVERY_EXIT:
+            # A hot journal: recoverable by a read-write open, so this is not
+            # memoized as a final verdict.
+            return "recoverable"
         verdict = "owned" if completed.returncode == 0 else "foreign"
         if len(_PREFLIGHT_MEMO) > 4096:
             _PREFLIGHT_MEMO.clear()
@@ -795,7 +874,7 @@ class CodexRolloutCache:
         """Make the cache and its sidecars private; False if that is impossible."""
         if self.path is None:
             return False
-        for suffix in ("", "-wal", "-shm"):
+        for suffix in ("", "-wal", "-shm", "-journal"):
             candidate = Path(str(self.path) + suffix)
             try:
                 if not os.path.lexists(candidate):
@@ -901,6 +980,16 @@ class CodexRolloutCache:
     def __exit__(self, exc_type, exc, traceback) -> None:
         self.close()
 
+    def _release_guard(self) -> None:
+        """Close the reader that suppressed checkpoint-on-close, once ownership is settled."""
+        guard = self._open_guard
+        self._open_guard = None
+        if guard is not None:
+            try:
+                guard.close()
+            except sqlite3.Error:
+                pass
+
     def _disable(self) -> None:
         connection = self._connection
         self._connection = None
@@ -911,21 +1000,7 @@ class CodexRolloutCache:
                 pass
         # The guard closes last: while it is open SQLite skips the
         # checkpoint-on-close for the connection above.
-        guard = self._open_guard
-        self._open_guard = None
-        if guard is not None:
-            try:
-                guard.close()
-            except sqlite3.Error:
-                pass
-            if self.path is not None:
-                # Opening the guard may have created -shm/-wal after the
-                # privacy pass, so make them private now.
-                for suffix in ("-wal", "-shm"):
-                    try:
-                        os.chmod(str(self.path) + suffix, 0o600, follow_symlinks=False)
-                    except OSError:
-                        pass
+        self._release_guard()
 
     def _counts(self) -> tuple[int, int] | None:
         """Authoritative entry and byte counts, or None if a row is malformed."""
