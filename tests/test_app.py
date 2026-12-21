@@ -3092,6 +3092,24 @@ class DashboardApiTests(unittest.TestCase):
             self.assertEqual(sidecar.read_bytes(), before, suffix)
             self.assertFalse(cache_path.exists(), suffix)
 
+    def test_codex_rollout_cache_accepts_cleared_persist_journal_with_records(self):
+        # A cleared PERSIST header is SQLite's "not hot" marker: it never
+        # replays the file, so stale records behind it are that database's own
+        # leftover and must not disable the cache.
+        cache_path = Path(self.tmpdir.name) / "cleared.sqlite3"
+        cache = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
+        try:
+            self.assertIsNotNone(cache._connection)
+        finally:
+            cache.close()
+        journal = Path(str(cache_path) + "-journal")
+        journal.write_bytes(bytes(512) + (1).to_bytes(4, "big") + b"stale page".ljust(4092, b"\x00"))
+        reopened = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
+        try:
+            self.assertIsNotNone(reopened._connection)
+        finally:
+            reopened.close()
+
     def test_codex_rollout_cache_refuses_when_reservation_is_uncertain(self):
         cache_path = Path(self.tmpdir.name) / "uncertain.sqlite3"
         with mock.patch.object(
