@@ -2863,6 +2863,99 @@ class DashboardApiTests(unittest.TestCase):
         aggregates = [sql for sql in statements if sql.strip().upper().startswith("SELECT COUNT(*)")]
         self.assertEqual(aggregates, [])
 
+    def test_codex_rollout_cache_preflight_keeps_held_locks(self):
+        # A same-process connection holds a write transaction open; the cache's
+        # preflight must not release it by opening and closing the same file.
+        foreign_path = Path(self.tmpdir.name) / "locked.sqlite3"
+        holder = sqlite3.connect(foreign_path)
+        try:
+            holder.execute("CREATE TABLE threads (id INTEGER PRIMARY KEY)")
+            holder.commit()
+            holder.execute("INSERT INTO threads VALUES (1)")
+            cache = dashboard_codex_rollout_cache.CodexRolloutCache(foreign_path)
+            try:
+                self.assertIsNone(cache._connection)
+            finally:
+                cache.close()
+            rival = sqlite3.connect(foreign_path, timeout=0.05)
+            try:
+                with self.assertRaises(sqlite3.OperationalError):
+                    rival.execute("INSERT INTO threads VALUES (2)")
+                    rival.commit()
+            finally:
+                rival.close()
+            holder.commit()
+            self.assertEqual(holder.execute("SELECT COUNT(*) FROM threads").fetchone()[0], 1)
+        finally:
+            holder.close()
+
+    def test_codex_rollout_cache_reserves_sidecar_names(self):
+        cache_path = Path(self.tmpdir.name) / "sidecar-cache.sqlite3"
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            source = Path(str(cache_path) + suffix)
+            source.write_text(f"source{suffix}", encoding="utf-8")
+            cache = dashboard_codex_rollout_cache.CodexRolloutCache(
+                cache_path, reserved_paths=[str(source)]
+            )
+            try:
+                self.assertIsNone(cache._connection, suffix)
+            finally:
+                cache.close()
+            self.assertEqual(source.read_text(encoding="utf-8"), f"source{suffix}")
+
+    def test_codex_rollout_cache_ignores_unusable_reserved_path(self):
+        cache_path = Path(self.tmpdir.name) / "unusable-reserved.sqlite3"
+        rollout_path = Path(self.tmpdir.name) / "unusable-reserved.jsonl"
+        rollout_path.write_text("fixture", encoding="utf-8")
+        events = [{"timestamp_ms": 3, "total": {"raw_input_tokens": 1, "output_tokens": None, "cache_read_tokens": None}, "delta": None, "response_id": None, "kind": "fixture"}]
+        with dashboard_codex_rollout_cache.CodexRolloutCache(
+            cache_path, reserved_paths=["bad\0path"]
+        ) as cache:
+            self.assertIsNotNone(cache._connection)
+            self.assertEqual(cache.get_or_parse(rollout_path, lambda _p: events), events)
+
+    def test_codex_rollout_cache_rejects_foreign_constraints(self):
+        setups = (
+            "CREATE TABLE rollout_usage (path TEXT PRIMARY KEY, device INTEGER NOT NULL, inode INTEGER NOT NULL, "
+            "size INTEGER NOT NULL CHECK(size >= 0), mtime_ns INTEGER NOT NULL, ctime_ns INTEGER NOT NULL, "
+            "events_json TEXT NOT NULL, parsed_at_ns INTEGER NOT NULL)",
+            "CREATE TABLE rollout_usage (path TEXT PRIMARY KEY DESC, device INTEGER NOT NULL, inode INTEGER NOT NULL, "
+            "size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, ctime_ns INTEGER NOT NULL, "
+            "events_json TEXT NOT NULL, parsed_at_ns INTEGER NOT NULL)",
+            "CREATE TABLE rollout_usage (path TEXT COLLATE NOCASE PRIMARY KEY, device INTEGER NOT NULL, inode INTEGER NOT NULL, "
+            "size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, ctime_ns INTEGER NOT NULL, "
+            "events_json TEXT NOT NULL, parsed_at_ns INTEGER NOT NULL)",
+        )
+        for setup in setups:
+            cache_path = Path(self.tmpdir.name) / f"table-props-{abs(hash(setup))}.sqlite3"
+            conn = sqlite3.connect(cache_path)
+            try:
+                conn.execute(setup)
+                conn.execute("PRAGMA user_version = 1")
+                conn.commit()
+            finally:
+                conn.close()
+            cache = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
+            self.assertIsNone(cache._connection, setup)
+            cache.close()
+
+    def test_codex_rollout_cache_rejects_oversized_payload_on_hit(self):
+        cache_path = Path(self.tmpdir.name) / "oversized-hit.sqlite3"
+        rollout_path = Path(self.tmpdir.name) / "oversized-hit.jsonl"
+        rollout_path.write_text("fixture", encoding="utf-8")
+        events = [{"timestamp_ms": 4, "total": {"raw_input_tokens": 1, "output_tokens": None, "cache_read_tokens": None}, "delta": None, "response_id": None, "kind": "fixture"}]
+        with dashboard_codex_rollout_cache.CodexRolloutCache(cache_path) as cache:
+            cache.get_or_parse(rollout_path, lambda _p: events)
+            connection = cache._connection
+            assert connection is not None
+            connection.execute(
+                f"UPDATE {dashboard_codex_rollout_cache._TABLE} SET events_json = printf('%*s[]', 67108864)"
+            )
+            connection.commit()
+            parser_calls = []
+            self.assertEqual(cache.get_or_parse(rollout_path, lambda p: parser_calls.append(p) or events), events)
+            self.assertEqual(parser_calls, [str(rollout_path)])
+
     def test_codex_rollout_cache_failure_falls_back_to_parser(self):
         cache_path = Path(self.tmpdir.name) / "cache-path-is-a-directory"
         cache_path.mkdir()

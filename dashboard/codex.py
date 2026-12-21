@@ -516,6 +516,12 @@ def codex_records(
             ORDER BY COALESCE(updated_at_ms, updated_at * 1000, created_at_ms, created_at * 1000) DESC
         """, params).fetchall()
 
+    def _all_rollout_paths() -> list[str]:
+        return [
+            row[0]
+            for row in conn.execute("SELECT rollout_path FROM threads WHERE rollout_path IS NOT NULL").fetchall()
+        ]
+
     conn = sqlite3.connect(f"file:{config.CODEX_STATE_PATH}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     updated_column = "COALESCE(updated_at_ms, updated_at * 1000, created_at_ms, created_at * 1000)"
@@ -539,10 +545,15 @@ def codex_records(
     finally:
         conn.close()
 
+    try:
+        all_rollout_paths = _all_rollout_paths()
+    except sqlite3.Error:
+        all_rollout_paths = []
+
     records: list[dict] = []
-    # Reserve every source rollout: a cache-path override must never be able to
-    # overwrite (or open as SQLite) a file the dashboard reads.
-    reserved = [row["rollout_path"] for row in rows if row["rollout_path"]]
+    # Reserve every source rollout, not just the range-selected rows: a cache-path
+    # override must never overwrite a rollout the dashboard could read.
+    reserved = all_rollout_paths + [row["rollout_path"] for row in rows if row["rollout_path"]]
     with CodexRolloutCache(config.CODEX_ROLLOUT_CACHE_PATH, reserved_paths=reserved) as rollout_cache:
         for row in rows:
             events = _iter_codex_usage_events(row["rollout_path"], cache=rollout_cache)

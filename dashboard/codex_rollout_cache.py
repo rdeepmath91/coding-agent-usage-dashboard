@@ -7,10 +7,13 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import Callable, Iterable
+from urllib.parse import quote
 
 CACHE_SCHEMA_VERSION = 2
 MAX_CACHE_ENTRIES = 8192
@@ -72,7 +75,54 @@ _EXPECTED_INDEXES = {
 _TZ_SAMPLE_START = 1_600_000_000  # 2020-09-13T12:26:40Z
 _TZ_SAMPLE_STEP = 30 * 24 * 60 * 60
 _TZ_SAMPLE_COUNT = 36
+_PREFLIGHT_MEMO: dict[tuple, bool] = {}
+_PREFLIGHT_PREFIX = "codex-cache-preflight-"
 _timezone_cache: dict[tuple, str] = {}
+
+
+def _classify_copy(source: str, scratch: str) -> bool:
+    """Copy source (+WAL) into scratch and classify the copy. Runs in a child."""
+    main_copy = os.path.join(scratch, "probe.sqlite3")
+    shutil.copyfile(source, main_copy)
+    for suffix in ("-wal", "-shm"):
+        sidecar = source + suffix
+        if os.path.isfile(sidecar) and not os.path.islink(sidecar):
+            shutil.copyfile(sidecar, main_copy + suffix)
+    connection = sqlite3.connect(main_copy, timeout=0.1)
+    try:
+        connection.execute("PRAGMA busy_timeout=100")
+        return _classify_schema(connection) is not None
+    finally:
+        connection.close()
+
+
+def _preflight_child_main(source: str) -> int:
+    scratch = tempfile.mkdtemp(prefix=_PREFLIGHT_PREFIX)
+    try:
+        return 0 if _classify_copy(source, scratch) else 1
+    except (OSError, sqlite3.Error, ValueError):
+        return 1
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _sweep_stale_preflight_dirs() -> None:
+    """Remove preflight scratch dirs left behind when a worker was killed."""
+    root = tempfile.gettempdir()
+    cutoff = time.time() - 3600
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return
+    for name in names:
+        if not name.startswith(_PREFLIGHT_PREFIX):
+            continue
+        candidate = os.path.join(root, name)
+        try:
+            if os.path.isdir(candidate) and os.lstat(candidate).st_mtime < cutoff:
+                shutil.rmtree(candidate, ignore_errors=True)
+        except OSError:
+            continue
 
 
 def _timezone_fingerprint() -> str:
@@ -80,11 +130,12 @@ def _timezone_fingerprint() -> str:
 
     Offsets sampled across three years distinguish most zones, but zones that
     agree over that window (America/Vancouver vs America/Los_Angeles around a
-    given date) would still collide, so the configured zone name is included
-    when TZ names a real zone. Recomputed whenever the process timezone changes
+    given date) would still collide, so the zone name is included when the
+    effective zone is known: TZ when set, otherwise the /etc/localtime target
+    that libc actually uses. Recomputed whenever the process timezone changes
     (time.tzset updates TZ/time.tzname/time.timezone).
     """
-    zone = os.environ.get("TZ", "")
+    zone = os.environ.get("TZ") or _system_zone_name()
     key = (zone, time.tzname, time.timezone, time.altzone)
     cached = _timezone_cache.get(key)
     if cached is not None:
@@ -100,6 +151,17 @@ def _timezone_fingerprint() -> str:
     fingerprint = "|".join([zone, *key[1], *(str(offset) for offset in offsets)])
     _timezone_cache[key] = fingerprint
     return fingerprint
+
+
+def _system_zone_name() -> str:
+    """The zone libc uses when TZ is unset, from the /etc/localtime target."""
+    try:
+        target = os.path.realpath("/etc/localtime")
+    except OSError:
+        return ""
+    marker = "/zoneinfo/"
+    index = target.find(marker)
+    return target[index + len(marker):] if index >= 0 else target
 
 
 def _is_usage_fields(value: object) -> bool:
@@ -180,6 +242,25 @@ def _index_shape(connection: sqlite3.Connection, index_name: str, index_column: 
     return seqno == 0 and name == index_column and desc == 0 and str(coll).upper() == "BINARY"
 
 
+_FORBIDDEN_DDL_TOKENS = (" check", " references", " collate", " unique", "without rowid", "strict")
+
+
+def _table_ddl_is_plain(connection: sqlite3.Connection) -> bool:
+    """Reject constraints that PRAGMA introspection cannot see (CHECK, REFERENCES...).
+
+    The table text is normalized (lowercase, collapsed whitespace) so formatting
+    differences from any SQLite writer do not matter; our own schema contains
+    none of these tokens.
+    """
+    row = connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (_TABLE,)
+    ).fetchone()
+    if row is None or not isinstance(row[0], str):
+        return False
+    normalized = " ".join(row[0].lower().split())
+    return not any(token in normalized for token in _FORBIDDEN_DDL_TOKENS)
+
+
 def _classify_schema(connection: sqlite3.Connection) -> str | None:
     """Return 'empty', 'legacy' or 'current' for this cache's database, else None.
 
@@ -189,6 +270,10 @@ def _classify_schema(connection: sqlite3.Connection) -> str | None:
     else and must not be modified.
     """
     try:
+        # A database tagged with an application id is not ours whatever its tables.
+        application_id = int(connection.execute("PRAGMA application_id").fetchone()[0])
+        if application_id not in (0,):
+            return None
         rows = connection.execute(
             "SELECT type, name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'"
         ).fetchall()
@@ -211,13 +296,23 @@ def _classify_schema(connection: sqlite3.Connection) -> str | None:
         ]
         if hidden:
             return None
+        if not _table_ddl_is_plain(connection):
+            return None
         # Exactly the primary-key autoindex for path, plus our plain indexes.
         index_list = connection.execute(f"PRAGMA index_list({_TABLE})").fetchall()
         for index_row in index_list:
             name, origin = index_row[1], index_row[3]
             if origin == "pk":
-                pk_columns = [r[2] for r in connection.execute(f"PRAGMA index_info({name})").fetchall()]
-                if index_row[2] != 1 or pk_columns != ["path"]:
+                pk_rows = connection.execute(f"PRAGMA index_xinfo({name})").fetchall()
+                pk_keyed = [row for row in pk_rows if row[5]]
+                if (
+                    index_row[2] != 1
+                    or len(pk_keyed) != 1
+                    or pk_keyed[0][2] != "path"
+                    or pk_keyed[0][3] != 0
+                    or str(pk_keyed[0][4]).upper() != "BINARY"
+                ):
+                    # A DESC, COLLATE or composite primary key is a different table.
                     return None
                 continue
             if origin != "c" or name not in _EXPECTED_INDEXES or not _is_plain_index(index_row):
@@ -241,28 +336,45 @@ def _classify_schema(connection: sqlite3.Connection) -> str | None:
     return None
 
 
-def _aliases_any(candidate: Path, reserved: Iterable[str]) -> bool:
-    """True if candidate names the same file as any reserved source path.
-
-    realpath covers lexical aliases and symlinks; samefile covers hardlinks.
-    Uncertain cases return True so the cache is skipped rather than risk
-    overwriting a source file.
-    """
-    try:
-        candidate_real = os.path.realpath(candidate)
-    except (OSError, ValueError):
-        return True
+def _reserve(reserved: Iterable[str]) -> tuple[set[str], set[tuple[int, int]]]:
+    """Precompute reserved real paths and (device, inode) pairs once per open."""
+    real_paths: set[str] = set()
+    identities: set[tuple[int, int]] = set()
     for item in reserved:
         if not item:
             continue
         try:
-            if os.path.realpath(item) == candidate_real:
-                return True
-            if os.path.exists(candidate) and os.path.exists(item) and os.path.samefile(candidate, item):
-                return True
+            real_paths.add(os.path.realpath(item))
+        except ValueError:
+            # Embedded NUL: not a filesystem path, so it cannot be aliased.
+            continue
+        except OSError:
+            continue
+        try:
+            stat = os.stat(item)
         except (OSError, ValueError):
+            continue
+        identities.add((stat.st_dev, stat.st_ino))
+    return real_paths, identities
+
+
+def _aliases(candidate: Path, reservation: tuple[set[str], set[tuple[int, int]]]) -> bool:
+    """True if candidate names the same file as any reserved source path.
+
+    realpath covers lexical aliases and symlinks; (device, inode) covers
+    hardlinks. Uncertain cases return True so the cache is skipped rather than
+    risk overwriting a source file.
+    """
+    real_paths, identities = reservation
+    try:
+        if os.path.realpath(candidate) in real_paths:
             return True
-    return False
+        stat = os.stat(candidate)
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True
+    return (stat.st_dev, stat.st_ino) in identities
 
 
 class CodexRolloutCache:
@@ -300,11 +412,16 @@ class CodexRolloutCache:
             if self.path.is_symlink():
                 self.path = None
                 return
-            if _aliases_any(self.path, reserved_paths):
-                # The configured cache path names a source rollout: writing SQLite
-                # pages there would destroy the JSONL it is supposed to cache.
-                self.path = None
-                return
+            reservation = _reserve(reserved_paths)
+            for candidate in (
+                self.path,
+                *(Path(str(self.path) + suffix) for suffix in ("-wal", "-shm", "-journal")),
+            ):
+                if _aliases(candidate, reservation):
+                    # The configured cache path (or one of its SQLite sidecars)
+                    # names a source rollout: writing there would destroy it.
+                    self.path = None
+                    return
             exists = self.path.exists()
             if exists and not self._preflight():
                 # Never touch a file that is not this cache's database: no chmod,
@@ -315,6 +432,11 @@ class CodexRolloutCache:
             connection = sqlite3.connect(self.path, timeout=0.1)
             self._connection = connection
             connection.execute("PRAGMA busy_timeout=100")
+            # Classify the live handle before chmod or any write: preflight saw a
+            # copy, and another process may have changed the file since.
+            if _classify_schema(connection) is None:
+                self._disable()
+                return
             if not self._secure_files():
                 self._disable()
                 return
@@ -338,12 +460,14 @@ class CodexRolloutCache:
             if not self._secure_files():
                 self._disable()
                 return
+            # Read the version before the counts: a commit in between then only
+            # makes the counts newer than the version, never stale-but-current.
+            self._data_version_seen = self._data_version()
             counts = self._counts()
             if counts is None:
                 self._disable()
                 return
             self._entry_count, self._event_bytes = counts
-            self._data_version_seen = self._data_version()
             self._prune_if_needed()
         except (OSError, sqlite3.Error, ValueError):
             self._disable()
@@ -359,29 +483,53 @@ class CodexRolloutCache:
     def _preflight(self) -> bool:
         """Decide ownership from the committed state without touching the original.
 
-        A read-only connection would still create -shm and recover (checkpoint) a
-        foreign WAL, so copy the database and its sidecars to a scratch directory
-        and inspect the copy normally: it sees WAL content exactly as a real open
-        would, and any recovery happens to the copy.
+        With no WAL, an immutable read of the main file is the whole truth and
+        takes no locks. With a pending WAL, the schema may live only there, so
+        the database is copied and classified in a child process: copying from
+        this process would interact with the POSIX locks it already holds on its
+        own connections, and a real open would recover (mutate) the WAL.
         """
         if self.path is None:
             return False
+        if self._has_pending_wal():
+            return self._classify_in_child()
         try:
-            with tempfile.TemporaryDirectory(prefix="codex-cache-preflight-") as scratch:
-                copy_path = Path(scratch) / "probe.sqlite3"
-                shutil.copyfile(self.path, copy_path)
-                for suffix in ("-wal", "-shm"):
-                    sidecar = Path(str(self.path) + suffix)
-                    if sidecar.is_file() and not sidecar.is_symlink():
-                        shutil.copyfile(sidecar, Path(str(copy_path) + suffix))
-                connection = sqlite3.connect(copy_path, timeout=0.1)
-                try:
-                    connection.execute("PRAGMA busy_timeout=100")
-                    return _classify_schema(connection) is not None
-                finally:
-                    connection.close()
-        except (OSError, sqlite3.Error, ValueError):
+            uri = f"file:{quote(str(self.path))}?mode=ro&immutable=1"
+            connection = sqlite3.connect(uri, uri=True, timeout=0.1)
+            try:
+                return _classify_schema(connection) is not None
+            finally:
+                connection.close()
+        except (sqlite3.Error, ValueError):
             return False
+
+    def _classify_in_child(self) -> bool:
+        if self.path is None:
+            return False
+        try:
+            stat = os.stat(self.path)
+            memo_key = (str(self.path), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        except (OSError, ValueError):
+            return False
+        memoized = _PREFLIGHT_MEMO.get(memo_key)
+        if memoized is not None:
+            return memoized
+        _sweep_stale_preflight_dirs()
+        try:
+            completed = subprocess.run(
+                [sys.executable, "-m", "dashboard.codex_rollout_cache", "--preflight", str(self.path)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+                check=False,
+            )
+            owned = completed.returncode == 0
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return False
+        if len(_PREFLIGHT_MEMO) > 4096:
+            _PREFLIGHT_MEMO.clear()
+        _PREFLIGHT_MEMO[memo_key] = owned
+        return owned
 
     def _secure_files(self) -> bool:
         """Make the cache and its sidecars private; False if that is impossible."""
@@ -602,7 +750,8 @@ class CodexRolloutCache:
         if not force and self._entry_count <= MAX_CACHE_ENTRIES and self._event_bytes <= MAX_CACHE_BYTES:
             return
         # Another instance's committed writes are visible through data_version.
-        self._sync_counts(self._data_version())
+        version_before = self._data_version()
+        self._sync_counts(version_before)
         if self._connection is None:
             return
         if self._entry_count <= MAX_CACHE_ENTRIES and self._event_bytes <= MAX_CACHE_BYTES:
@@ -645,7 +794,9 @@ class CodexRolloutCache:
                 connection.commit()
                 self._pending_writes = 0
                 self._last_commit = time.monotonic()
-                self._data_version_seen = self._data_version()
+                # Only trust the kept counts for version_before (read before the
+                # eviction); anything newer is re-read on the next check.
+                self._data_version_seen = version_before
         except sqlite3.Error:
             self._disable()
 
@@ -758,14 +909,19 @@ class CodexRolloutCache:
                 # Missing, malformed or future timestamps cannot prove freshness.
                 self._delete(cache_key)
             elif now_ns - cached_at < CACHE_ENTRY_TTL_SECONDS * 1_000_000_000:
-                try:
-                    events = json.loads(cached[5])
-                except (TypeError, ValueError, RecursionError):
+                payload = cached[5]
+                if not isinstance(payload, str) or len(payload) > MAX_EVENT_CACHE_BYTES:
+                    # A tampered or corrupt row must not be decoded past the cap.
                     self._delete(cache_key)
                 else:
-                    if _is_cached_events(events):
-                        return events
-                    self._delete(cache_key)
+                    try:
+                        events = json.loads(payload)
+                    except (TypeError, ValueError, RecursionError):
+                        self._delete(cache_key)
+                    else:
+                        if _is_cached_events(events):
+                            return events
+                        self._delete(cache_key)
 
         # A parse can be long (minutes for giant rollouts) and the worker can be
         # killed mid-parse, so make completed work durable before starting it.
@@ -812,3 +968,9 @@ class CodexRolloutCache:
         finally:
             self._commit_pending()
             self._disable()
+
+
+if __name__ == "__main__":  # pragma: no cover - exercised via subprocess
+    if len(sys.argv) == 3 and sys.argv[1] == "--preflight":
+        sys.exit(_preflight_child_main(sys.argv[2]))
+    sys.exit(2)
