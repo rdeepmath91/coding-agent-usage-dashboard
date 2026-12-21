@@ -158,10 +158,14 @@ def _cleared_records_ok(sidecar: Path, database: Path) -> bool:
     """Whether a cleared journal's leftovers look like SQLite page records.
 
     A zeroed PERSIST header can be followed by retained page records, so the
-    tail cannot be required to be zero. The first nonzero byte must start a
-    record at a sector boundary, and the records must parse for some valid
+    tail cannot be required to be zero. A record starts at a sector boundary
+    (the page number may begin with zero bytes, so the first nonzero byte is
+    not necessarily the start), and the records must parse for some valid
     page size (the journal may predate a page-size change) with every page
-    number plausible and page 1 carrying the SQLite header. Arbitrary content
+    number plausible and page 1 carrying the SQLite header. SQLite's
+    journal_size_limit can also cut the last record short, so an exact EOF
+    after a whole record is not required, but at least one record must be
+    present and every record present must be plausible. Arbitrary content
     behind a zero prefix is refused, and an I/O failure propagates.
     """
     try:
@@ -171,9 +175,6 @@ def _cleared_records_ok(sidecar: Path, database: Path) -> bool:
         db_pages = max(1, db_size // db_page_size)
         with open(sidecar, "rb") as handle:
             data = handle.read(_ZERO_SCAN_LIMIT_BYTES)
-            # Whether the whole file was seen: a bounded read of a huge journal
-            # still validates the records it did read.
-            complete = not handle.read(1)
         first_nonzero = 0
         while first_nonzero < len(data) and data[first_nonzero] == 0:
             first_nonzero += 1
@@ -181,42 +182,58 @@ def _cleared_records_ok(sidecar: Path, database: Path) -> bool:
             # No records behind the header.
             return True
         candidates = [db_page_size] + [size for size in _SECTOR_SIZES if size >= 512 and size != db_page_size]
-        # A record's page number can itself begin with zero bytes (page 1 is
-        # 00 00 00 01), so the record may start before the first nonzero byte:
-        # every sector boundary at or before it is tried.
-        start = first_nonzero - first_nonzero % 512
-        while start < first_nonzero + 512:
+        # Try each sector boundary that could hold the first record: the one
+        # before the first nonzero byte (a page number with leading zeros) and
+        # that boundary itself (padding between the header and the records).
+        boundary = first_nonzero - first_nonzero % 512
+        for start in (boundary, boundary + 512):
             for page_size in candidates:
-                if _records_plausible(data, start, page_size + 8, db_pages, complete):
+                if _records_plausible(data, start, page_size + 8, db_pages):
                     return True
-            start += 512
         return False
     except FileNotFoundError:
         return False
 
 
-def _shm_header_ok(path: Path) -> bool:
-    """Whether a -shm file looks like a wal-index rather than an unrelated file.
+def _shm_header_ok(head: bytes) -> bool:
+    """Whether a -shm header looks like a wal-index rather than an unrelated file.
 
-    The header's first integer is the wal-index version (or zero for a file
-    SQLite zeroed or never finished): a SQLite database, text or other content
-    is refused. An I/O error is not a verdict, so it propagates.
+    The wal-index header is iVersion, unused, iChange, unused, szPage, then
+    three more fields: the version must be SQLite's (or zero for a file it
+    zeroed) and the page size must be a power of two in range. A SQLite
+    database, text or other content is refused.
     """
-    with open(path, "rb") as handle:
-        head = handle.read(96)
-    if len(head) < 4:
+    if len(head) < 16:
         return True
-    version = int.from_bytes(head[0:4], sys.byteorder)
-    return version == 0 or _WAL_INDEX_VERSION == version
+    version_le = int.from_bytes(head[0:4], "little")
+    version_be = int.from_bytes(head[0:4], "big")
+    if version_le == _WAL_INDEX_VERSION:
+        order = "little"
+    elif version_be == _WAL_INDEX_VERSION:
+        order = "big"
+    elif head[0:4] == b"\x00" * 4:
+        # SQLite zeroed it (or never finished writing): a reader recreates it.
+        return True
+    else:
+        return False
+    page_size = int.from_bytes(head[14:16], order)
+    if page_size == 0:
+        return True
+    if page_size == 1:
+        page_size = 65536
+    return 512 <= page_size <= 65536 and page_size % 512 == 0 and page_size & (page_size - 1) == 0
 
 
-def _records_plausible(data: bytes, start: int, stride: int, db_pages: int, complete: bool) -> bool:
-    """Whether records at start, every stride bytes, all look like page records."""
+def _records_plausible(data: bytes, start: int, stride: int, db_pages: int) -> bool:
+    """Whether records at start, every stride bytes, all look like page records.
+
+    At least one record must be present and every record that is present must
+    be plausible. A final record cut short by SQLite's journal_size_limit is
+    accepted; a boundary landing exactly on EOF proves nothing and is not.
+    """
     position = start
     seen = 0
-    while position < len(data):
-        if position + 4 > len(data):
-            return not complete
+    while position + stride <= len(data) or position + 4 <= len(data):
         page_number = int.from_bytes(data[position:position + 4], "big")
         # A record's page number never exceeds the database it belongs to
         # (with slack for pages freed since).
@@ -227,12 +244,14 @@ def _records_plausible(data: bytes, start: int, stride: int, db_pages: int, comp
             # SQLite header right after it.
             if data[position + 4:position + 20] != b"SQLite format 3\x00":
                 return False
-        position += stride
         seen += 1
         if seen > 65536:
             # More records than any supported cache: stop scanning.
             return False
-    return position == len(data) or not complete
+        position += stride
+    # At least one record must have been seen. A final record cut short by
+    # journal_size_limit is accepted, and a bounded read judges what it saw.
+    return seen > 0
 
 
 def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
@@ -353,21 +372,7 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
     # but a WAL setup that failed part-way can leave a smaller or partial file
     # behind, and a stale one must not make the cache permanently unreachable:
     # a reader recreates it. Only its header must be structurally possible.
-    if size < 96:
-        return False
-    version = head[0:4]
-    if int.from_bytes(version, "little") == _WAL_INDEX_VERSION:
-        order = "little"
-    elif int.from_bytes(version, "big") == _WAL_INDEX_VERSION:
-        order = "big"
-    else:
-        return False
-    page_size = int.from_bytes(head[14:16], order)
-    if page_size == 0:
-        return True
-    if page_size == 1:
-        page_size = 65536
-    return page_size >= 512 and page_size <= 65536 and page_size % 512 == 0 and page_size & (page_size - 1) == 0
+    return _shm_header_ok(head)
 
 
 def _page_size_of(header: bytes) -> int:
@@ -659,7 +664,12 @@ def _classify_copy(source: str, scratch: str) -> int:
 
 
 def _preflight_child_main(source: str) -> int:
-    scratch = tempfile.mkdtemp(prefix=_PREFLIGHT_PREFIX)
+    try:
+        scratch = tempfile.mkdtemp(prefix=_PREFLIGHT_PREFIX)
+    except OSError:
+        # No scratch space is a transient condition, not a verdict about the
+        # database: exit indeterminate so the parent does not memoize it.
+        return _CHILD_INDETERMINATE_EXIT
     try:
         Path(scratch, _scratch_marker()).touch()
         result = _classify_copy(source, scratch)
@@ -1172,13 +1182,12 @@ class CodexRolloutCache:
                         # SQLite would overwrite: never ours.
                         or shm_info.st_nlink > 1
                         or _aliases(Path(shm), reservation)
-                        # A -shm that exists here must be a real wal-index (or
-                        # the empty/partial leftover SQLite recreates), not an
-                        # unrelated file that merely appeared at this path.
-                        or not _shm_header_ok(Path(shm))
                     ):
                         self.path = None
                         return
+                    # Its content is validated by the preflight child: reading
+                    # it here would close a descriptor and release this
+                    # process's POSIX locks on the database.
                 # One read-only connection does double duty: its read makes it a
                 # real reader, so the read-write close skips its checkpoint (a
                 # concurrent commit cannot be recovered into the main file), and
@@ -1480,7 +1489,14 @@ class CodexRolloutCache:
                     # An indeterminate read is not a verdict about ownership:
                     # returning without a decision keeps it out of the memo.
                     return None, ()
-                owned = owned and main_version <= CACHE_SCHEMA_VERSION and main_kind in ("empty", "legacy", "current")
+                # The same pairing the live initializer enforces: a version
+                # mark that does not match its schema (a legacy table marked
+                # v2) is refused there, so it must not be recovered here.
+                main_paired = (
+                    main_kind in ("current", "empty")
+                    or (main_kind == "legacy" and main_version < CACHE_SCHEMA_VERSION)
+                )
+                owned = owned and main_version <= CACHE_SCHEMA_VERSION and main_paired
                 if owned and kind == "current":
                     # Its own size metadata must be valid too, or the live
                     # open would reject it after recovering the original. Only
