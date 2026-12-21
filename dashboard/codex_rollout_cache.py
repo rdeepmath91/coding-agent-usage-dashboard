@@ -20,6 +20,9 @@ MAX_CACHE_BYTES = 512 * 1024 * 1024
 COMMIT_EVERY_WRITES = 32
 # Commit completed entries on a bounded interval so a killed worker keeps its progress.
 COMMIT_EVERY_SECONDS = 0.25
+# Evict below the caps in one pass: pruning is O(cache size), so doing it once per
+# tenth of the cap keeps admission cheap on a full cache.
+_PRUNE_TARGET_RATIO = 0.9
 # Re-validate cached rollout files after this long even if their stat signature is unchanged.
 # Rollouts are append-only, so size/mtime/ctime already catch every append; this TTL only
 # guards against writes that preserve all three. It must stay far longer than one full
@@ -79,6 +82,13 @@ def _file_signature(path: str) -> tuple[int, int, int, int, int]:
     )
 
 
+def _row_bytes(value: object) -> int | None:
+    """Validate a persisted size field; None means the row is malformed."""
+    if type(value) is not int or value < 0:
+        return None
+    return value
+
+
 class CodexRolloutCache:
     """Cache selected usage events by path and cheap filesystem metadata.
 
@@ -107,56 +117,94 @@ class CodexRolloutCache:
             if version > CACHE_SCHEMA_VERSION:
                 self._disable()
                 return
-            if version < CACHE_SCHEMA_VERSION:
-                self._initialize_schema(connection, version)
+            if version < CACHE_SCHEMA_VERSION and not self._initialize_schema(connection):
+                self._disable()
+                return
             os.chmod(self.path, 0o600)
-            self._entry_count, self._event_bytes = connection.execute(
-                f"SELECT COUNT(*), COALESCE(SUM(events_bytes), 0) FROM {_TABLE}"
-            ).fetchone()
+            counts = self._counts()
+            if counts is None:
+                self._disable()
+                return
+            self._entry_count, self._event_bytes = counts
             self._prune_if_needed()
         except (OSError, sqlite3.Error):
             self._disable()
 
     @staticmethod
-    def _initialize_schema(connection: sqlite3.Connection, version: int) -> None:
-        """Create or migrate the cache schema.
+    def _initialize_schema(connection: sqlite3.Connection) -> bool:
+        """Create or migrate the cache schema in one transaction.
 
-        Only runs when the on-disk version is old, so a warm open stays read-only
-        and a concurrent writer cannot block it behind a schema write lock.
+        Returns False for unrelated databases or an incomplete migration. The
+        existing table is never dropped in response to an error, so a failed
+        migration cannot discard cached data.
         """
-        migrated = False
-        if version == 1:
-            try:
-                connection.execute(
-                    f"ALTER TABLE {_TABLE} ADD COLUMN events_bytes INTEGER NOT NULL DEFAULT 0"
-                )
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+        except sqlite3.Error:
+            return False
+        try:
+            # Another process may have migrated while this one waited for the lock.
+            version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            if version > CACHE_SCHEMA_VERSION:
+                connection.rollback()
+                return False
+            if version == CACHE_SCHEMA_VERSION:
+                connection.rollback()
+                return True
+            foreign_tables = connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' "
+                "AND name NOT LIKE 'sqlite_%' AND name != ?",
+                (_TABLE,),
+            ).fetchall()
+            if foreign_tables:
+                # Not this cache's database: never modify it.
+                connection.rollback()
+                return False
+            columns = {row[1] for row in connection.execute(f"PRAGMA table_info({_TABLE})").fetchall()}
+            if columns and "events_json" not in columns:
+                connection.rollback()
+                return False
+            if columns and version == 1:
+                if "events_bytes" not in columns:
+                    connection.execute(
+                        f"ALTER TABLE {_TABLE} ADD COLUMN events_bytes INTEGER NOT NULL DEFAULT 0"
+                    )
+                # Backfill unconditionally: a half-migrated database may already have
+                # the column with default zeros, and the update is idempotent.
                 connection.execute(f"UPDATE {_TABLE} SET events_bytes = length(events_json)")
-                migrated = True
-            except sqlite3.Error:
-                migrated = False
-        if not migrated:
-            connection.execute(f"DROP TABLE IF EXISTS {_TABLE}")
-        connection.execute(
-            f"""
-            CREATE TABLE IF NOT EXISTS {_TABLE} (
-                path TEXT PRIMARY KEY,
-                device INTEGER NOT NULL,
-                inode INTEGER NOT NULL,
-                size INTEGER NOT NULL,
-                mtime_ns INTEGER NOT NULL,
-                ctime_ns INTEGER NOT NULL,
-                events_json TEXT NOT NULL,
-                events_bytes INTEGER NOT NULL,
-                parsed_at_ns INTEGER NOT NULL
+            connection.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS {_TABLE} (
+                    path TEXT PRIMARY KEY,
+                    device INTEGER NOT NULL,
+                    inode INTEGER NOT NULL,
+                    size INTEGER NOT NULL,
+                    mtime_ns INTEGER NOT NULL,
+                    ctime_ns INTEGER NOT NULL,
+                    events_json TEXT NOT NULL,
+                    events_bytes INTEGER NOT NULL,
+                    parsed_at_ns INTEGER NOT NULL
+                )
+                """
             )
-            """
-        )
-        connection.execute(f"CREATE INDEX IF NOT EXISTS {_TABLE}_parsed_at ON {_TABLE}(parsed_at_ns)")
-        # Covering index: recounting COUNT(*) and SUM(events_bytes) reads only the
-        # index, so forced pre-parse recounts stay sub-millisecond on large caches.
-        connection.execute(f"CREATE INDEX IF NOT EXISTS {_TABLE}_events_bytes ON {_TABLE}(events_bytes)")
-        connection.execute(f"PRAGMA user_version = {CACHE_SCHEMA_VERSION}")
-        connection.commit()
+            connection.execute(f"CREATE INDEX IF NOT EXISTS {_TABLE}_parsed_at ON {_TABLE}(parsed_at_ns)")
+            # Covering index: recounting COUNT(*) and SUM(events_bytes) reads only the
+            # index, so forced pre-parse recounts stay sub-millisecond on large caches.
+            connection.execute(f"CREATE INDEX IF NOT EXISTS {_TABLE}_events_bytes ON {_TABLE}(events_bytes)")
+            connection.execute(f"PRAGMA user_version = {CACHE_SCHEMA_VERSION}")
+            connection.commit()
+        except sqlite3.Error:
+            try:
+                connection.rollback()
+            except sqlite3.Error:
+                pass
+            return False
+        try:
+            # WAL lets a warm reader open and read while another instance writes.
+            connection.execute("PRAGMA journal_mode = WAL")
+        except sqlite3.Error:
+            pass
+        return True
 
     def __enter__(self) -> CodexRolloutCache:
         return self
@@ -173,6 +221,23 @@ class CodexRolloutCache:
             except sqlite3.Error:
                 pass
 
+    def _counts(self) -> tuple[int, int] | None:
+        """Authoritative entry and byte counts, or None if a row is malformed."""
+        connection = self._connection
+        if connection is None:
+            return None
+        try:
+            row = connection.execute(
+                f"SELECT COUNT(*), COALESCE(SUM(events_bytes), 0), "
+                f"COALESCE(SUM(typeof(events_bytes) != 'integer' OR events_bytes < 0), 0) "
+                f"FROM {_TABLE}"
+            ).fetchone()
+        except sqlite3.Error:
+            return None
+        if int(row[2] or 0):
+            return None
+        return int(row[0]), int(row[1] or 0)
+
     def _delete(self, path: str) -> None:
         connection = self._connection
         if connection is None:
@@ -183,9 +248,13 @@ class CodexRolloutCache:
             ).fetchone()
             if row is None:
                 return
+            byte_count = _row_bytes(row[0])
+            if byte_count is None:
+                self._disable()
+                return
             connection.execute(f"DELETE FROM {_TABLE} WHERE path = ?", (path,))
             self._entry_count -= 1
-            self._event_bytes -= int(row[0] or 0)
+            self._event_bytes -= byte_count
             self._pending_writes += 1
             if (
                 self._pending_writes >= COMMIT_EVERY_WRITES
@@ -224,31 +293,50 @@ class CodexRolloutCache:
             return
         if not force and self._entry_count <= MAX_CACHE_ENTRIES and self._event_bytes <= MAX_CACHE_BYTES:
             return
+        counts = self._counts()
+        if counts is None:
+            self._disable()
+            return
+        self._entry_count, self._event_bytes = counts
+        if self._entry_count <= MAX_CACHE_ENTRIES and self._event_bytes <= MAX_CACHE_BYTES:
+            self._maybe_commit(force=force)
+            return
+        entry_target = max(1, int(MAX_CACHE_ENTRIES * _PRUNE_TARGET_RATIO))
+        byte_target = max(1, int(MAX_CACHE_BYTES * _PRUNE_TARGET_RATIO))
+        evicted: list[tuple[str]] = []
+        kept_paths: set[str] = set()
+        kept_bytes = 0
         try:
-            # events_bytes is a stored integer, so a recount never reads payload text.
-            self._entry_count, self._event_bytes = connection.execute(
-                f"SELECT COUNT(*), COALESCE(SUM(events_bytes), 0) FROM {_TABLE}"
-            ).fetchone()
-            if self._entry_count <= MAX_CACHE_ENTRIES and self._event_bytes <= MAX_CACHE_BYTES:
-                self._maybe_commit(force=force)
-                return
-            rows = connection.execute(
+            cursor = connection.execute(
                 f"SELECT path, events_bytes FROM {_TABLE} ORDER BY parsed_at_ns DESC, path DESC"
-            ).fetchall()
-            kept_paths: set[str] = set()
-            kept_bytes = 0
-            for path, byte_count in rows:
-                byte_count = int(byte_count or 0)
-                if len(kept_paths) < MAX_CACHE_ENTRIES and kept_bytes + byte_count <= MAX_CACHE_BYTES:
-                    kept_paths.add(path)
-                    kept_bytes += byte_count
-            evicted = [(path,) for path, _ in rows if path not in kept_paths]
+            )
+            while True:
+                rows = cursor.fetchmany(256)
+                if not rows:
+                    break
+                for path, byte_count in rows:
+                    byte_count = _row_bytes(byte_count)
+                    if byte_count is None:
+                        self._disable()
+                        return
+                    if not kept_paths:
+                        # Keep the newest entry if it fits the hard caps, even when
+                        # it alone exceeds the low-water target.
+                        entry_limit, byte_limit = MAX_CACHE_ENTRIES, MAX_CACHE_BYTES
+                    else:
+                        entry_limit, byte_limit = entry_target, byte_target
+                    if len(kept_paths) < entry_limit and kept_bytes + byte_count <= byte_limit:
+                        kept_paths.add(path)
+                        kept_bytes += byte_count
+                    else:
+                        evicted.append((path,))
             if evicted:
                 connection.executemany(f"DELETE FROM {_TABLE} WHERE path = ?", evicted)
                 self._entry_count = len(kept_paths)
                 self._event_bytes = kept_bytes
                 connection.commit()
                 self._pending_writes = 0
+                self._last_commit = time.monotonic()
         except sqlite3.Error:
             self._disable()
 
@@ -260,6 +348,12 @@ class CodexRolloutCache:
             previous = connection.execute(
                 f"SELECT events_bytes FROM {_TABLE} WHERE path = ?", (path,)
             ).fetchone()
+            previous_bytes = 0
+            if previous is not None:
+                previous_bytes = _row_bytes(previous[0])
+                if previous_bytes is None:
+                    self._disable()
+                    return
             connection.execute(
                 f"""
                 INSERT INTO {_TABLE} (
@@ -280,7 +374,7 @@ class CodexRolloutCache:
             if previous is None:
                 self._entry_count += 1
             else:
-                self._event_bytes -= int(previous[0] or 0)
+                self._event_bytes -= previous_bytes
             self._event_bytes += len(events_json)
             self._pending_writes += 1
             if (
@@ -302,7 +396,7 @@ class CodexRolloutCache:
     def _parse_safely(path: str, parser: Callable[[str], list[dict]]) -> list[dict]:
         try:
             return parser(path)
-        except OSError:
+        except (OSError, ValueError):
             return []
 
     def get_or_parse(self, path: str | os.PathLike[str] | None, parser: Callable[[str], list[dict]]) -> list[dict]:
@@ -316,6 +410,11 @@ class CodexRolloutCache:
 
         connection = self._connection
         if connection is None:
+            # Still validate the path: an unstatable path must not reach the parser.
+            try:
+                os.stat(source_path)
+            except (OSError, ValueError):
+                return []
             return self._parse_safely(source_path, parser)
 
         try:
@@ -355,10 +454,10 @@ class CodexRolloutCache:
 
         # A parse can be long (minutes for giant rollouts) and the worker can be
         # killed mid-parse, so make completed work durable before starting it.
-        # Commit first, then prune: pruning then sees every row, including a
-        # concurrent instance's, so the configured bounds hold afterwards.
-        self._commit_pending()
+        # Prune first: it recounts every row (including a concurrent instance's),
+        # evicts back under the caps, and commits the pending writes with them.
         self._prune_if_needed(force=True)
+        self._commit_pending()
         try:
             events = parser(source_path)
         except OSError:
