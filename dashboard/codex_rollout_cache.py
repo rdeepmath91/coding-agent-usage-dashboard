@@ -36,16 +36,65 @@ MAX_TOKEN_VALUE = 10**12
 # A single rollout cannot produce more events than this; bounds decode work per entry.
 MAX_CACHE_EVENTS_PER_ENTRY = 2_000_000
 _TABLE = "rollout_usage"
-_TABLE_INDEXES = frozenset({f"{_TABLE}_parsed_at", f"{_TABLE}_events_bytes"})
 _EVENT_FIELDS = ("timestamp_ms", "total", "delta", "response_id", "kind")
 _TOKEN_FIELDS = ("raw_input_tokens", "output_tokens", "cache_read_tokens")
 _LEGACY_COLUMNS = frozenset(
     {"path", "device", "inode", "size", "mtime_ns", "ctime_ns", "events_json", "parsed_at_ns"}
 )
 _CURRENT_COLUMNS = _LEGACY_COLUMNS | {"events_bytes"}
+# Full column definitions (name, type, notnull, default, pk), in declaration order.
+# Names alone are not ownership: a foreign table can reuse every name.
+_LEGACY_DEFS = (
+    ("path", "TEXT", 0, None, 1),
+    ("device", "INTEGER", 1, None, 0),
+    ("inode", "INTEGER", 1, None, 0),
+    ("size", "INTEGER", 1, None, 0),
+    ("mtime_ns", "INTEGER", 1, None, 0),
+    ("ctime_ns", "INTEGER", 1, None, 0),
+    ("events_json", "TEXT", 1, None, 0),
+    ("parsed_at_ns", "INTEGER", 1, None, 0),
+)
+# events_bytes may be added by ALTER TABLE (appended, default '0') or be part of
+# the original CREATE TABLE (before parsed_at_ns, no default).
+_EVENTS_BYTES_DEF = ("events_bytes", "INTEGER", 1, None, 0)
+_CURRENT_DEFS = (
+    _LEGACY_DEFS[:7] + (_EVENTS_BYTES_DEF,) + _LEGACY_DEFS[7:],
+    _LEGACY_DEFS + (("events_bytes", "INTEGER", 1, "0", 0),),
+)
+_EXPECTED_INDEXES = {
+    f"{_TABLE}_parsed_at": "parsed_at_ns",
+    f"{_TABLE}_events_bytes": "events_bytes",
+}
 # Parser output can depend on the local timezone (naive timestamps become local ms),
-# so entries are keyed by timezone context as well as path.
-_TZ_CONTEXT = "|".join(time.tzname)
+# so entries are keyed by the timezone's behavior, not its abbreviation: Asia/Shanghai
+# and America/Regina are both "CST" and 14 hours apart.
+_TZ_SAMPLE_START = 1_600_000_000  # 2020-09-13T12:26:40Z
+_TZ_SAMPLE_STEP = 30 * 24 * 60 * 60
+_TZ_SAMPLE_COUNT = 36
+_timezone_cache: dict[tuple, str] = {}
+
+
+def _timezone_fingerprint() -> str:
+    """Identity of the current timezone's UTC offsets across three years.
+
+    Recomputed whenever the process timezone changes (time.tzset updates
+    time.tzname/time.timezone), so callers never reuse another zone's entries.
+    """
+    key = (time.tzname, time.timezone, time.altzone)
+    cached = _timezone_cache.get(key)
+    if cached is not None:
+        return cached
+    offsets = []
+    for step in range(_TZ_SAMPLE_COUNT):
+        stamp = _TZ_SAMPLE_START + step * _TZ_SAMPLE_STEP
+        local = time.localtime(stamp)
+        gmtoff = getattr(local, "tm_gmtoff", None)
+        if gmtoff is None:
+            gmtoff = int(time.mktime(local) - stamp)
+        offsets.append(int(gmtoff))
+    fingerprint = "|".join([*key[0], *(str(offset) for offset in offsets)])
+    _timezone_cache[key] = fingerprint
+    return fingerprint
 
 
 def _is_usage_fields(value: object) -> bool:
@@ -114,7 +163,8 @@ def _classify_schema(connection: sqlite3.Connection) -> str | None:
     """Return 'empty', 'legacy' or 'current' for this cache's database, else None.
 
     Only the exact known cache shapes qualify: any other table, view, trigger or
-    index means the file belongs to something else and must not be modified.
+    index, or a same-named table with different column or index definitions,
+    means the file belongs to something else and must not be modified.
     """
     try:
         rows = connection.execute(
@@ -124,17 +174,32 @@ def _classify_schema(connection: sqlite3.Connection) -> str | None:
             return None
         tables = {name for kind, name in rows if kind == "table"}
         indexes = {name for kind, name in rows if kind == "index"}
-        if tables - {_TABLE} or indexes - _TABLE_INDEXES:
+        if tables - {_TABLE} or indexes - set(_EXPECTED_INDEXES):
             return None
         if not tables:
             return "empty" if not rows else None
-        columns = {row[1] for row in connection.execute(f"PRAGMA table_info({_TABLE})").fetchall()}
+        columns = tuple(
+            (row[1], str(row[2]).upper(), int(row[3]), row[4], int(row[5]))
+            for row in connection.execute(f"PRAGMA table_info({_TABLE})").fetchall()
+        )
+        for index_name, index_column in _EXPECTED_INDEXES.items():
+            if index_name not in indexes:
+                continue
+            index_columns = [
+                row[2] for row in connection.execute(f"PRAGMA index_info({index_name})").fetchall()
+            ]
+            index_row = connection.execute(
+                "SELECT tbl_name FROM sqlite_master WHERE type = 'index' AND name = ?",
+                (index_name,),
+            ).fetchone()
+            if index_columns != [index_column] or index_row is None or index_row[0] != _TABLE:
+                return None
+        if columns == _LEGACY_DEFS:
+            return "legacy"
+        if columns in _CURRENT_DEFS:
+            return "current"
     except sqlite3.Error:
         return None
-    if columns == _CURRENT_COLUMNS:
-        return "current"
-    if columns == _LEGACY_COLUMNS:
-        return "legacy"
     return None
 
 
@@ -210,6 +275,14 @@ class CodexRolloutCache:
         except (OSError, sqlite3.Error, ValueError):
             self._disable()
 
+    def _has_pending_wal(self) -> bool:
+        if self.path is None:
+            return False
+        try:
+            return Path(str(self.path) + "-wal").stat().st_size > 0
+        except OSError:
+            return False
+
     def _preflight(self) -> bool:
         """Inspect an existing file read-only before opening it for writing.
 
@@ -225,11 +298,19 @@ class CodexRolloutCache:
             return False
         try:
             connection.execute("PRAGMA busy_timeout=100")
-            return _classify_schema(connection) is not None
+            kind = _classify_schema(connection)
         except sqlite3.Error:
             return False
         finally:
             connection.close()
+        if kind in ("legacy", "current"):
+            return True
+        if kind == "empty":
+            # Immutable reads ignore the WAL: an apparently empty main file may
+            # still hold a foreign schema in pending WAL frames. Only treat it as
+            # ours when there is no pending WAL content to recover and mutate.
+            return not self._has_pending_wal()
+        return False
 
     def _secure_files(self) -> bool:
         """Make the cache and its sidecars private; False if that is impossible."""
@@ -279,22 +360,31 @@ class CodexRolloutCache:
                 kind = "current"
             if kind == "current":
                 # Repair rows the migration has not sized yet, in bounded batches
-                # that commit as they go.
+                # keyed by rowid (a legacy cache may hold NULL paths), each checked
+                # for progress so a stuck batch cannot loop forever.
                 while True:
                     batch = connection.execute(
-                        f"SELECT path, length(events_json) FROM {_TABLE} "
+                        f"SELECT rowid, length(events_json) FROM {_TABLE} "
                         f"WHERE events_bytes = 0 AND length(events_json) > 0 LIMIT 128"
                     ).fetchall()
                     if not batch:
                         break
+                    updated_before = connection.total_changes
                     connection.executemany(
-                        f"UPDATE {_TABLE} SET events_bytes = ? WHERE path = ?",
-                        [(int(size or 0), path) for path, size in batch],
+                        f"UPDATE {_TABLE} SET events_bytes = ? WHERE rowid = ?",
+                        [(int(size or 0), rowid) for rowid, size in batch],
                     )
                     connection.commit()
+                    if connection.total_changes == updated_before:
+                        return False
+                if connection.in_transaction:
+                    # The initial BEGIN is still open when no repair was needed;
+                    # drop its lock before taking a fresh one.
+                    connection.rollback()
                 connection.execute("BEGIN IMMEDIATE")
                 version = int(connection.execute("PRAGMA user_version").fetchone()[0])
                 if version == CACHE_SCHEMA_VERSION:
+                    # Fully repaired by an earlier, interrupted run.
                     connection.rollback()
                     return True
             connection.execute(
@@ -533,7 +623,7 @@ class CodexRolloutCache:
         except (TypeError, ValueError):
             return []
         cache_key = hashlib.sha256(
-            os.fsencode(os.path.abspath(source_path) + "\0" + _TZ_CONTEXT)
+            os.fsencode(os.path.abspath(source_path) + "\0" + _timezone_fingerprint())
         ).hexdigest()
 
         connection = self._connection
