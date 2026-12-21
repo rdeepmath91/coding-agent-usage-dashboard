@@ -130,24 +130,61 @@ _ZERO_SCAN_LIMIT_BYTES = 4 * 1024 * 1024
 
 
 def _zero_padding(sidecar: Path, offset: int) -> bool:
-    """Whether everything after offset is zero, bounded for a huge journal.
+    """Whether everything after offset is zero, bounded while reading.
 
-    A cleared PERSIST journal is zero padding; SQLite never writes a cleared
-    header in front of records. The scan is bounded so an implausibly large
-    all-zero file cannot exhaust the loader's time budget.
+    A cleared PERSIST journal has a zero header; anything after it is either
+    zero padding or retained page records, judged by the caller. The scan is
+    bounded by bytes actually read (not by an earlier stat), so a file that
+    grows after the check cannot exhaust the loader's time budget.
     """
+    remaining = _ZERO_SCAN_LIMIT_BYTES
     try:
-        size = os.lstat(sidecar).st_size
-        if size - offset > _ZERO_SCAN_LIMIT_BYTES:
-            return False
         with open(sidecar, "rb") as handle:
             handle.seek(offset)
-            while chunk := handle.read(65536):
+            while remaining > 0:
+                chunk = handle.read(min(65536, remaining))
+                if not chunk:
+                    return True
+                remaining -= len(chunk)
                 if chunk.count(0) != len(chunk):
                     return False
-    except OSError:
+            # The allowance ran out: only accept it if the file ends here.
+            return not handle.read(1)
+    except FileNotFoundError:
         return False
-    return True
+
+
+def _cleared_records_ok(sidecar: Path, database: Path) -> bool:
+    """Whether a cleared journal's leftovers look like SQLite page records.
+
+    A zeroed PERSIST header can be followed by retained page records, so the
+    tail cannot be required to be zero. It is accepted when the padding up to
+    the first sector is zero and the first record's page number is plausible
+    for this database: arbitrary content behind a zero prefix is refused, and
+    an I/O failure propagates instead of becoming a verdict.
+    """
+    try:
+        db_size = os.lstat(database).st_size
+        with open(database, "rb") as handle:
+            page_size = _page_size_of(handle.read(100)) or 4096
+        db_pages = max(1, db_size // page_size)
+        with open(sidecar, "rb") as handle:
+            handle.seek(28)
+            padding = handle.read(512 - 28)
+            if padding.count(0) != len(padding):
+                return False
+            first = handle.read(4)
+            if not first:
+                # Nothing retained past the header.
+                return True
+            if len(first) < 4:
+                return False
+            page_number = int.from_bytes(first, "big")
+            # A record's page number never exceeds the database it belongs to
+            # (with slack for pages freed since).
+            return 1 <= page_number <= db_pages + 1024
+    except FileNotFoundError:
+        return False
 
 
 def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
@@ -162,8 +199,9 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
     sidecar = str(database) + suffix
     try:
         info = os.lstat(sidecar)
-    except OSError:
+    except FileNotFoundError:
         return False
+    # Any other stat error is not absence: it propagates as indeterminate.
     # Only a regular file can be a SQLite sidecar: reading a symlink or a device
     # would touch something that is not this database's file at all.
     if not stat_module.S_ISREG(info.st_mode):
@@ -223,9 +261,10 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
         cleared = head == b"\x00" * len(head)
         if cleared:
             # A clean PERSIST leftover: its whole header is zero, and
-            # journal_size_limit can truncate it below a full header. The rest
-            # of the file must be zero padding too, or it is not a journal.
-            return _zero_padding(sidecar, len(head))
+            # journal_size_limit can truncate it below a full header. SQLite
+            # can still retain page records after that header, so the tail is
+            # accepted only as zero padding (bounded) or as plausible records.
+            return _zero_padding(Path(sidecar), len(head)) or _cleared_records_ok(Path(sidecar), database)
         if len(head) < 28:
             return False
         original_pages = int.from_bytes(head[16:20], "big")
@@ -258,11 +297,11 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
             # An unsynced header must be a whole first sector.
             return False
         return True
-    # -shm: a full wal-index. Its header integers are in native byte order,
-    # so the byte order is taken from iVersion and then applied to szPage too
-    # (offset 14); SQLite encodes a 65536-byte page as 1, and zero is a valid
-    # index for an empty WAL.
-    if size < 32768 or size % 32768:
+    # -shm: a wal-index. A fully built one is a whole number of 32 KiB blocks,
+    # but a WAL setup that failed part-way can leave a smaller or partial file
+    # behind, and a stale one must not make the cache permanently unreachable:
+    # a reader recreates it. Only its header must be structurally possible.
+    if size < 96:
         return False
     version = head[0:4]
     if int.from_bytes(version, "little") == _WAL_INDEX_VERSION:
@@ -1083,6 +1122,13 @@ class CodexRolloutCache:
                 # mode change.
                 self._disable()
                 return
+            # Size metadata is validated before any persistent change: a cache
+            # whose own metadata is malformed is refused without being
+            # chmodded, migrated or switched to WAL. Only a current schema has
+            # the column (a new or legacy database is initialized below).
+            if kind == "current" and not _size_metadata_valid(connection):
+                self._disable()
+                return
             # Migration writes usage payloads, so its targets are made private
             # first: a later refusal must not leave them committed into a
             # world-readable WAL. This only tightens permissions (no schema
@@ -1100,12 +1146,6 @@ class CodexRolloutCache:
             if _classify_schema(connection) != "current":
                 self._disable()
                 return
-            # Size metadata is validated before any persistent change: a cache
-            # whose own metadata is malformed is refused without being
-            # chmodded or switched to WAL.
-            if not _size_metadata_valid(connection):
-                self._disable()
-                return
             # Everything is verified: only now change permissions again (the
             # migration may have created a WAL).
             if not self._secure_files():
@@ -1113,11 +1153,20 @@ class CodexRolloutCache:
                 return
             # Connection-local: a reopened cache reverts to FULL without this.
             connection.execute("PRAGMA synchronous = NORMAL")
-            if str(connection.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
+            mode_before = str(connection.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+            if mode_before != "wal":
                 try:
                     connection.execute("PRAGMA journal_mode = WAL")
                 except sqlite3.Error:
-                    pass
+                    # A half-completed WAL setup can leave the main header marked
+                    # WAL and a partial -shm behind: undo the mark so the cache
+                    # is not permanently unreachable.
+                    try:
+                        connection.execute("PRAGMA journal_mode = DELETE")
+                    except sqlite3.Error:
+                        pass
+                    self._disable()
+                    return
             self._release_guard()
             # Counts are read only now, after the journal-mode setup, and the
             # data version is read first: a commit in between then only makes
@@ -1252,7 +1301,7 @@ class CodexRolloutCache:
                 # The live initializer applies the same pairing: a v2 mark on a
                 # legacy/empty table is refused there, so it must not be
                 # recovered here (recovery would truncate a refused database).
-                owned = kind == "current" or (kind == "legacy" and version < CACHE_SCHEMA_VERSION)
+                owned = kind == "current" or (kind == "legacy" and version < CACHE_SCHEMA_VERSION) or (kind == "empty" and version < CACHE_SCHEMA_VERSION)
                 if owned and kind == "current":
                     # Its own size metadata must be valid too, or the live
                     # open would reject it after recovering the original. Only
@@ -1368,12 +1417,18 @@ class CodexRolloutCache:
         for suffix in ("", "-wal", "-shm", "-journal"):
             candidate = Path(str(self.path) + suffix)
             try:
-                if not os.path.lexists(candidate):
-                    continue
-                if candidate.is_symlink() or not candidate.is_file():
+                # lstat, not lexists: lexists reports an I/O error as absence,
+                # which would let a world-readable WAL be skipped silently.
+                info = os.lstat(candidate)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return False
+            try:
+                if stat_module.S_ISLNK(info.st_mode) or not stat_module.S_ISREG(info.st_mode):
                     # A symlinked sidecar would chmod an unrelated target.
                     return False
-                if stat_module.S_IMODE(os.lstat(candidate).st_mode) != 0o600:
+                if stat_module.S_IMODE(info.st_mode) != 0o600:
                     pending.append(candidate)
             except OSError:
                 return False
