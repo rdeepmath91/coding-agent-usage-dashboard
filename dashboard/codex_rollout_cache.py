@@ -158,40 +158,62 @@ def _cleared_records_ok(sidecar: Path, database: Path) -> bool:
     """Whether a cleared journal's leftovers look like SQLite page records.
 
     A zeroed PERSIST header can be followed by retained page records, so the
-    tail cannot be required to be zero. It is accepted when the padding up to
-    the first sector is zero and the first record's page number is plausible
-    for this database: arbitrary content behind a zero prefix is refused, and
-    an I/O failure propagates instead of becoming a verdict.
+    tail cannot be required to be zero. The first nonzero byte must start a
+    record at a sector boundary, and the records must parse for some valid
+    page size (the journal may predate a page-size change) with every page
+    number plausible and page 1 carrying the SQLite header. Arbitrary content
+    behind a zero prefix is refused, and an I/O failure propagates.
     """
     try:
         db_size = os.lstat(database).st_size
         with open(database, "rb") as handle:
-            page_size = _page_size_of(handle.read(100)) or 4096
-        db_pages = max(1, db_size // page_size)
+            db_page_size = _page_size_of(handle.read(100)) or 4096
+        db_pages = max(1, db_size // db_page_size)
         with open(sidecar, "rb") as handle:
-            handle.seek(28)
-            padding = handle.read(512 - 28)
-            if padding.count(0) != len(padding):
-                return False
-            first = handle.read(4)
-            if not first:
-                # Nothing retained past the header.
+            data = handle.read(_ZERO_SCAN_LIMIT_BYTES)
+            # Whether the whole file was seen: a bounded read of a huge journal
+            # still validates the records it did read.
+            complete = not handle.read(1)
+        start = 0
+        while start < len(data) and data[start] == 0:
+            start += 1
+        if start < 28:
+            # No records behind the header.
+            return True
+        if start % 512 or start + 4 > len(data):
+            return False
+        candidates = [db_page_size] + [size for size in _SECTOR_SIZES if size >= 512 and size != db_page_size]
+        for page_size in candidates:
+            if _records_plausible(data, start, page_size + 8, db_pages, complete):
                 return True
-            if len(first) < 4:
-                return False
-            page_number = int.from_bytes(first, "big")
-            # A record's page number never exceeds the database it belongs to
-            # (with slack for pages freed since).
-            if not 1 <= page_number <= db_pages + 1024:
-                return False
-            # Page 1 must carry the SQLite header: a plausible number alone is
-            # not proof that this is a page record.
-            if page_number != 1:
-                return True
-            page = first + handle.read(page_size - 4)
-            return page[:16] == b"SQLite format 3\x00"
+        return False
     except FileNotFoundError:
         return False
+
+
+def _records_plausible(data: bytes, start: int, stride: int, db_pages: int, complete: bool) -> bool:
+    """Whether records at start, every stride bytes, all look like page records."""
+    position = start
+    seen = 0
+    while position < len(data):
+        if position + 4 > len(data):
+            return not complete
+        page_number = int.from_bytes(data[position:position + 4], "big")
+        # A record's page number never exceeds the database it belongs to
+        # (with slack for pages freed since).
+        if not 1 <= page_number <= db_pages + 1024:
+            return False
+        if page_number == 1:
+            # The page number precedes the page itself: page 1 carries the
+            # SQLite header right after it.
+            if data[position + 4:position + 20] != b"SQLite format 3\x00":
+                return False
+        position += stride
+        seen += 1
+        if seen > 65536:
+            # More records than any supported cache: stop scanning.
+            return False
+    return position == len(data) or not complete
 
 
 def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
@@ -1025,7 +1047,14 @@ class CodexRolloutCache:
                 # missing main file.
                 for suffix in ("-wal", "-shm", "-journal"):
                     sidecar = str(self.path) + suffix
-                    if os.path.lexists(sidecar) and os.path.getsize(sidecar) > 0:
+                    try:
+                        sidecar_size = os.lstat(sidecar).st_size
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        self.path = None
+                        return
+                    if sidecar_size > 0:
                         self.path = None
                         return
             if not exists:
@@ -1034,9 +1063,16 @@ class CodexRolloutCache:
                 # them (a -wal is recovered into the new database, -journal and
                 # -shm are removed).
                 for suffix in ("-wal", "-shm", "-journal"):
-                    if os.path.lexists(str(self.path) + suffix):
+                    try:
+                        # lstat, not lexists: a stat error is not absence.
+                        os.lstat(str(self.path) + suffix)
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
                         self.path = None
                         return
+                    self.path = None
+                    return
             if exists:
                 signature_at_preflight = _signature(self.path)
                 verdict = self._preflight()
@@ -1200,13 +1236,17 @@ class CodexRolloutCache:
                 return
             # A completed v2 cache has no pending backfill: a non-empty payload
             # still marked zero would be excluded from the byte budget forever.
-            if kind == "current" and version == CACHE_SCHEMA_VERSION and _pending_backfill_count(connection) != 0:
+            # This is also what decides whether the projected-total scan below
+            # is needed: it is index-backed, while the projection scans every
+            # payload, so on a healthy warm open it must not run.
+            pending = _pending_backfill_count(connection)
+            if kind == "current" and version == CACHE_SCHEMA_VERSION and pending != 0:
                 self._disable()
                 return
             # The aggregate the migration would produce is validated here too:
             # discovering an overflow inside the migration would happen after
             # the first chmod.
-            if kind == "current" and not _projected_total_valid(connection):
+            if kind == "current" and pending and not _projected_total_valid(connection):
                 self._disable()
                 return
             # Migration writes usage payloads, so its targets are made private
@@ -1253,9 +1293,10 @@ class CodexRolloutCache:
                 # the data version is read first: a commit in between then only
                 # makes the counts newer than the version, never stale-but-
                 # current. The first real WAL access can fail after the mode
-                # switch succeeded, so it shares the setup's failure handling.
-                self._data_version_seen = self._data_version()
-                counts = self._counts()
+                # switch succeeded, so it uses reads that raise (the normal
+                # helpers swallow errors, which would hide exactly that).
+                self._data_version_seen = int(connection.execute("PRAGMA data_version").fetchone()[0])
+                counts = self._counts_strict()
             except sqlite3.Error:
                 try:
                     connection.execute("PRAGMA journal_mode = DELETE")
@@ -1366,14 +1407,19 @@ class CodexRolloutCache:
             budget -= copied
             for suffix in ("-wal", "-journal"):
                 sidecar = str(self.path) + suffix
-                if os.path.lexists(sidecar):
-                    # Only regular files: a symlinked sidecar would copy its target.
-                    if os.path.islink(sidecar) or not os.path.isfile(sidecar):
-                        return None, ()
-                    written = _bounded_copy(Path(sidecar), Path(str(copy) + suffix), budget)
-                    if written is None:
-                        return None, ()
-                    budget -= written
+                try:
+                    # lstat, not lexists: an I/O error must not silently leave a
+                    # hot journal out of the copy that authorizes recovery.
+                    os.lstat(sidecar)
+                except FileNotFoundError:
+                    continue
+                # Only regular files: a symlinked sidecar would copy its target.
+                if os.path.islink(sidecar) or not os.path.isfile(sidecar):
+                    return None, ()
+                written = _bounded_copy(Path(sidecar), Path(str(copy) + suffix), budget)
+                if written is None:
+                    return None, ()
+                budget -= written
             # The identity captured before copying must still hold, and it is
             # this verified signature that the caller must require at the live
             # open: if the files were replaced meanwhile, this verdict describes
@@ -1392,14 +1438,13 @@ class CodexRolloutCache:
                 # legacy/empty table is refused there, so it must not be
                 # recovered here (recovery would truncate a refused database).
                 owned = kind == "current" or (kind == "legacy" and version < CACHE_SCHEMA_VERSION) or (kind == "empty" and version < CACHE_SCHEMA_VERSION)
-                if kind == "empty":
-                    # Recovering to an empty schema discards whatever the main
-                    # file holds now. It is only ours when the main file does
-                    # not itself identify a foreign database (a future version,
-                    # a foreign application id or a foreign schema): a hot
-                    # journal must never authorize replacing one.
-                    main_version, main_kind = _readonly_identity(str(self.path))
-                    owned = owned and main_version <= CACHE_SCHEMA_VERSION and main_kind in ("empty", "legacy", "current")
+                # Recovering discards whatever the main file holds now, so it
+                # is only ours when the main file does not itself identify a
+                # foreign database (a future version, a foreign application id
+                # or a foreign schema): a stale journal must never authorize
+                # replacing one, whatever schema the journal would restore.
+                main_version, main_kind = _readonly_identity(str(self.path))
+                owned = owned and main_version <= CACHE_SCHEMA_VERSION and main_kind in ("empty", "legacy", "current")
                 if owned and kind == "current":
                     # Its own size metadata must be valid too, or the live
                     # open would reject it after recovering the original. Only
@@ -1408,9 +1453,10 @@ class CodexRolloutCache:
                     metadata = _size_metadata_valid(connection)
                     owned = metadata is True
                     if owned:
-                        # The pending backfill must not overflow either: the
-                        # live open would truncate the original before finding
-                        # out. An indeterminate read is not a verdict.
+                        # The pending backfill must not overflow either, and a
+                        # completed v2 cache must have none left: the live open
+                        # would truncate the original before finding out. An
+                        # indeterminate read is not a verdict.
                         try:
                             projected = connection.execute(
                                 f"SELECT COALESCE(SUM(CASE WHEN events_bytes = 0 THEN length(CAST(events_json AS BLOB)) ELSE events_bytes END), 0) "
@@ -1420,7 +1466,11 @@ class CodexRolloutCache:
                             owned = False
                             metadata = None
                         else:
-                            owned = 0 <= int(projected or 0) <= _SQLITE_INT_MAX
+                            pending = _pending_backfill_count(connection) if version == CACHE_SCHEMA_VERSION else 0
+                            owned = (
+                                0 <= int(projected or 0) <= _SQLITE_INT_MAX
+                                and pending == 0
+                            )
             finally:
                 connection.close()
             if not owned and metadata is not None:
@@ -1713,17 +1763,21 @@ class CodexRolloutCache:
 
     def _counts(self) -> tuple[int, int] | None:
         """Authoritative entry and byte counts, or None if a row is malformed."""
+        try:
+            return self._counts_strict()
+        except sqlite3.Error:
+            return None
+
+    def _counts_strict(self) -> tuple[int, int] | None:
+        """Like _counts, but a SQLite error raises instead of reading as None."""
         connection = self._connection
         if connection is None:
             return None
-        try:
-            row = connection.execute(
-                f"SELECT COUNT(*), COALESCE(SUM(events_bytes), 0), "
-                f"COALESCE(SUM(typeof(events_bytes) != 'integer' OR events_bytes < 0), 0) "
-                f"FROM {_TABLE}"
-            ).fetchone()
-        except sqlite3.Error:
-            return None
+        row = connection.execute(
+            f"SELECT COUNT(*), COALESCE(SUM(events_bytes), 0), "
+            f"COALESCE(SUM(typeof(events_bytes) != 'integer' OR events_bytes < 0), 0) "
+            f"FROM {_TABLE}"
+        ).fetchone()
         if int(row[2] or 0):
             return None
         return int(row[0]), int(row[1] or 0)
