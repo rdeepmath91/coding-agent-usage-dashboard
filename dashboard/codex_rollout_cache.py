@@ -187,6 +187,11 @@ def _cleared_records_ok(sidecar: Path, database: Path) -> bool:
         # that boundary itself (padding between the header and the records).
         boundary = first_nonzero - first_nonzero % 512
         for start in (boundary, boundary + 512):
+            if start > len(data):
+                continue
+            # Everything skipped must be zero padding, never other content.
+            if data[:start].count(0) != start:
+                continue
             for page_size in candidates:
                 if _records_plausible(data, start, page_size + 8, db_pages):
                     return True
@@ -204,7 +209,9 @@ def _shm_header_ok(head: bytes) -> bool:
     database, text or other content is refused.
     """
     if len(head) < 16:
-        return True
+        # Shorter than a wal-index header: only an empty file (which SQLite
+        # recreates) is acceptable.
+        return not head
     version_le = int.from_bytes(head[0:4], "little")
     version_be = int.from_bytes(head[0:4], "big")
     if version_le == _WAL_INDEX_VERSION:
@@ -212,8 +219,9 @@ def _shm_header_ok(head: bytes) -> bool:
     elif version_be == _WAL_INDEX_VERSION:
         order = "big"
     elif head[0:4] == b"\x00" * 4:
-        # SQLite zeroed it (or never finished writing): a reader recreates it.
-        return True
+        # SQLite zeroed it (or never finished writing): a reader recreates it,
+        # but only the rest of the header being zero proves that.
+        return head.count(0) == len(head)
     else:
         return False
     page_size = int.from_bytes(head[14:16], order)
@@ -227,13 +235,20 @@ def _shm_header_ok(head: bytes) -> bool:
 def _records_plausible(data: bytes, start: int, stride: int, db_pages: int) -> bool:
     """Whether records at start, every stride bytes, all look like page records.
 
-    At least one record must be present and every record that is present must
-    be plausible. A final record cut short by SQLite's journal_size_limit is
-    accepted; a boundary landing exactly on EOF proves nothing and is not.
+    At least one whole record must be present and every record that is present
+    must be plausible. SQLite can write an extra journal header mid-file and
+    can cut the last record short (journal_size_limit), so a full 28-byte
+    header at a record boundary is skipped and a truncated tail is accepted;
+    a boundary landing exactly on EOF proves nothing and is not a match.
     """
     position = start
     seen = 0
     while position + stride <= len(data) or position + 4 <= len(data):
+        if data[position:position + 8] == _ROLLBACK_JOURNAL_MAGIC:
+            # An additional journal segment header: skip it with its sector
+            # padding, then continue with records.
+            position += 512
+            continue
         page_number = int.from_bytes(data[position:position + 4], "big")
         # A record's page number never exceeds the database it belongs to
         # (with slack for pages freed since).
@@ -241,8 +256,9 @@ def _records_plausible(data: bytes, start: int, stride: int, db_pages: int) -> b
             return False
         if page_number == 1:
             # The page number precedes the page itself: page 1 carries the
-            # SQLite header right after it.
-            if data[position + 4:position + 20] != b"SQLite format 3\x00":
+            # SQLite header right after it (unless truncated).
+            available = data[position + 4:position + 20]
+            if available and available != b"SQLite format 3\x00"[:len(available)]:
                 return False
         seen += 1
         if seen > 65536:
@@ -683,6 +699,152 @@ def _preflight_child_main(source: str) -> int:
     return result if result in (_CHILD_FUTURE_EXIT, _CHILD_RECOVERY_EXIT, _CHILD_INDETERMINATE_EXIT) else 1
 
 
+def _recover_child_main(source: str, signature: tuple) -> int:
+    """Verify a private recovery of source, in this (child) process.
+
+    Every file open happens here, never in the parent that may hold SQLite
+    locks: copying the database in the parent would release this process's
+    POSIX locks even when the database is then refused. Exit 0 means the
+    recovered copy is our cache, 1 that it is not, 5 that no verdict was
+    possible.
+    """
+    try:
+        scratch = tempfile.mkdtemp(prefix=_PREFLIGHT_PREFIX)
+    except OSError:
+        return _CHILD_INDETERMINATE_EXIT
+    try:
+        Path(scratch, _scratch_marker()).touch()
+        verdict = _recover_copy_in(source, scratch, signature)
+    except (OSError, sqlite3.Error, ValueError):
+        return _CHILD_INDETERMINATE_EXIT
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    if verdict is None:
+        return _CHILD_INDETERMINATE_EXIT
+    return 0 if verdict else 1
+
+
+_RECOVER_BOOTSTRAP = (
+    "import sys; sys.path.insert(0, sys.argv[1]); "
+    "from dashboard import codex_rollout_cache as m; "
+    "sys.exit(m._recover_child_main(sys.argv[2], eval(sys.argv[3])))"
+)
+
+
+def _recover_copy_in(source: str, scratch: str, signature: tuple) -> bool | None:
+    """Whether a private copy of source recovers to our schema.
+
+    None when the answer is indeterminate (an I/O error, a changed file): such
+    a result must not be remembered, or a transient failure becomes permanent.
+    """
+    copy = Path(scratch, "recover.sqlite3")
+    # Copies are streamed with one shared byte allowance, so a file that grows
+    # while being copied still cannot exceed the budget. The allowance is
+    # debited by bytes actually written, not by the sizes sampled earlier.
+    budget = _RECOVERY_COPY_LIMIT_BYTES
+    copied = _bounded_copy(Path(source), copy, budget)
+    if copied is None:
+        return None
+    budget -= copied
+    for suffix in ("-wal", "-journal"):
+        sidecar = source + suffix
+        try:
+            # lstat, not lexists: an I/O error must not silently leave a hot
+            # journal out of the copy that authorizes recovery.
+            os.lstat(sidecar)
+        except FileNotFoundError:
+            continue
+        # Only regular files: a symlinked sidecar would copy its target.
+        if os.path.islink(sidecar) or not os.path.isfile(sidecar):
+            return None
+        written = _bounded_copy(Path(sidecar), Path(str(copy) + suffix), budget)
+        if written is None:
+            return None
+        budget -= written
+    # The identity captured before copying must still hold, and it is this
+    # verified signature that the caller requires at the live open: if the
+    # files were replaced meanwhile, this verdict describes something else.
+    if _signature(Path(source)) != signature:
+        return None
+    connection = sqlite3.connect(copy, timeout=0.1)
+    try:
+        # The recovered copy must itself be our cache (current, or legacy from
+        # an interrupted migration): recovering a future or foreign database
+        # in the original would modify it.
+        version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+        kind = _classify_schema(connection) if version <= CACHE_SCHEMA_VERSION else None
+        # The live initializer applies the same pairing: a v2 mark on a
+        # legacy/empty table is refused there, so it must not be recovered
+        # here (recovery would truncate a refused database).
+        owned = (
+            kind == "current"
+            or (kind == "legacy" and version < CACHE_SCHEMA_VERSION)
+            or (kind == "empty" and version < CACHE_SCHEMA_VERSION)
+        )
+        # Recovering discards whatever the main file holds now, so it is only
+        # ours when the main file does not itself identify a foreign database
+        # (a future version, a foreign application id or a foreign schema): a
+        # stale journal must never authorize replacing one, whatever schema
+        # the journal would restore.
+        main_version, main_kind = _readonly_identity(source)
+        if main_kind is None:
+            return None
+        # The same pairing the live initializer enforces: a version mark that
+        # does not match its schema (a legacy table or an empty file marked
+        # v2) is refused there, so it must not be recovered here.
+        main_paired = (
+            main_kind == "current"
+            or (main_kind == "empty" and main_version < CACHE_SCHEMA_VERSION)
+            or (main_kind == "legacy" and main_version < CACHE_SCHEMA_VERSION)
+        )
+        owned = owned and main_version <= CACHE_SCHEMA_VERSION and main_paired
+        if owned and kind == "current":
+            # Its own size metadata must be valid too, or the live open would
+            # reject it after recovering the original. Only a definitive answer
+            # counts: an indeterminate read must not become a refusal.
+            metadata = _size_metadata_valid(connection)
+            owned = metadata is True
+            if owned:
+                # The pending backfill must not overflow either, and a
+                # completed v2 cache must have none left: the live open would
+                # truncate the original before finding out.
+                try:
+                    projected = connection.execute(
+                        f"SELECT COALESCE(SUM(CASE WHEN events_bytes = 0 THEN length(CAST(events_json AS BLOB)) ELSE events_bytes END), 0) "
+                        f"FROM {_TABLE}"
+                    ).fetchone()[0]
+                except sqlite3.Error:
+                    return None
+                pending = _pending_backfill_count(connection) if version == CACHE_SCHEMA_VERSION else 0
+                if pending is None:
+                    return None
+                owned = 0 <= int(projected or 0) <= _SQLITE_INT_MAX and pending == 0
+        return owned
+    finally:
+        connection.close()
+
+
+def _stat_identity(path: str) -> tuple:
+    """A file's stat identity, or () when it does not exist.
+
+    An I/O error is not absence: it propagates so the caller refuses.
+    """
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return ()
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink)
+
+
+def _present(path: str) -> bool:
+    """Whether path exists; an I/O error is not absence and propagates."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def _readonly_is_owned(source: str) -> bool:
     """Read-only proof that this is our cache without any side effect.
 
@@ -1071,6 +1233,7 @@ class CodexRolloutCache:
                     return
             exists = self.path.exists()
             signature_at_preflight: tuple = ()
+            shm_at_preflight: tuple | None = None
             if exists and os.path.getsize(self.path) == 0:
                 # An empty main file beside a nonempty WAL is ambiguous: the WAL
                 # may hold an unrelated database, and any SQLite open would
@@ -1106,6 +1269,11 @@ class CodexRolloutCache:
                     return
             if exists:
                 signature_at_preflight = _signature(self.path)
+                # -shm is excluded from the signature (readers update it), so
+                # its identity is bound separately: a -shm that appears or is
+                # replaced after the child validated the old state was never
+                # checked, and SQLite would overwrite it.
+                shm_at_preflight = _stat_identity(str(self.path) + "-shm")
                 verdict = self._preflight()
                 recovery_verified = False
                 if verdict == "recoverable":
@@ -1187,7 +1355,11 @@ class CodexRolloutCache:
                         return
                     # Its content is validated by the preflight child: reading
                     # it here would close a descriptor and release this
-                    # process's POSIX locks on the database.
+                    # process's POSIX locks on the database. Its identity must
+                    # still be the one the child validated.
+                    if _stat_identity(shm) != shm_at_preflight:
+                        self.path = None
+                        return
                 # One read-only connection does double duty: its read makes it a
                 # real reader, so the read-write close skips its checkpoint (a
                 # concurrent commit cannot be recovered into the main file), and
@@ -1401,30 +1573,50 @@ class CodexRolloutCache:
             pass
         return self._classify_in_child()
 
+    def _run_child(self, bootstrap: str, argument: str) -> int | None:
+        """Run a preflight-style child; None when no exit code was produced.
+
+        A spawn failure, a timeout or a signal is not a verdict: the caller
+        must not memoize it as one.
+        """
+        try:
+            completed = subprocess.run(
+                [sys.executable, "-c", bootstrap, str(Path(__file__).resolve().parent.parent), str(self.path), argument],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=60,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+        if completed.returncode < 0:
+            return None
+        return completed.returncode
+
     def _recover_copy(self) -> tuple[bool | None, tuple]:
         """Whether a private copy of this database recovers to our schema.
 
         Only used for this application's own cache when a hot journal blocks a
-        read-only open. SQLite rolls the journal back in a private copy, so the
-        original files are never modified; None means the check was impossible.
-        Returns the verdict and the signature that was actually verified, so the
-        caller can require that exact state at the live open.
+        read-only open. The copy and every inspection run in a child process:
+        opening the original's files here would release this process's POSIX
+        locks even when the database is then refused. None means the check was
+        impossible. Returns the verdict and the signature that was actually
+        verified, so the caller can require that exact state at the live open.
         """
         if self.path is None:
             return None, ()
         try:
             signature = _signature(self.path)
-            main_size = os.path.getsize(self.path)
-            sidecar_sizes = [
-                os.path.getsize(str(self.path) + suffix)
+            total_size = os.path.getsize(self.path) + sum(
+                os.lstat(str(self.path) + suffix).st_size
                 for suffix in ("-wal", "-journal")
-                if os.path.lexists(str(self.path) + suffix)
-            ]
+                if _present(str(self.path) + suffix)
+            )
         except OSError:
             return None, ()
         # The whole copy is bounded, not just the main file: a hot journal can
         # be as large as the database itself.
-        if main_size + sum(sidecar_sizes) > _RECOVERY_COPY_LIMIT_BYTES:
+        if total_size > _RECOVERY_COPY_LIMIT_BYTES:
             # Implausibly large for this small cache: refuse instead of copying
             # it again on every open.
             self._remember_negative(signature)
@@ -1433,108 +1625,13 @@ class CodexRolloutCache:
         # it, every open would copy the same large journal again.
         if self._memo_negative(signature):
             return None, ()
-        scratch = tempfile.mkdtemp(prefix=_PREFLIGHT_PREFIX)
-        try:
-            Path(scratch, _scratch_marker()).touch()
-            copy = Path(scratch, "recover.sqlite3")
-            # Copies are streamed with one shared byte allowance, so a file that
-            # grows while being copied still cannot exceed the budget. The
-            # allowance is debited by bytes actually written, not by the sizes
-            # sampled earlier.
-            budget = _RECOVERY_COPY_LIMIT_BYTES
-            copied = _bounded_copy(self.path, copy, budget)
-            if copied is None:
-                return None, ()
-            budget -= copied
-            for suffix in ("-wal", "-journal"):
-                sidecar = str(self.path) + suffix
-                try:
-                    # lstat, not lexists: an I/O error must not silently leave a
-                    # hot journal out of the copy that authorizes recovery.
-                    os.lstat(sidecar)
-                except FileNotFoundError:
-                    continue
-                # Only regular files: a symlinked sidecar would copy its target.
-                if os.path.islink(sidecar) or not os.path.isfile(sidecar):
-                    return None, ()
-                written = _bounded_copy(Path(sidecar), Path(str(copy) + suffix), budget)
-                if written is None:
-                    return None, ()
-                budget -= written
-            # The identity captured before copying must still hold, and it is
-            # this verified signature that the caller must require at the live
-            # open: if the files were replaced meanwhile, this verdict describes
-            # something else.
-            if _signature(self.path) != signature:
-                return None, ()
-            connection = sqlite3.connect(copy, timeout=0.1)
-            metadata: bool | None = True
-            try:
-                # The recovered copy must itself be our cache (current, or
-                # legacy from an interrupted migration): recovering a future or
-                # foreign database in the original would modify it.
-                version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-                kind = _classify_schema(connection) if version <= CACHE_SCHEMA_VERSION else None
-                # The live initializer applies the same pairing: a v2 mark on a
-                # legacy/empty table is refused there, so it must not be
-                # recovered here (recovery would truncate a refused database).
-                owned = kind == "current" or (kind == "legacy" and version < CACHE_SCHEMA_VERSION) or (kind == "empty" and version < CACHE_SCHEMA_VERSION)
-                # Recovering discards whatever the main file holds now, so it
-                # is only ours when the main file does not itself identify a
-                # foreign database (a future version, a foreign application id
-                # or a foreign schema): a stale journal must never authorize
-                # replacing one, whatever schema the journal would restore.
-                main_version, main_kind = _readonly_identity(str(self.path))
-                if main_kind is None:
-                    # An indeterminate read is not a verdict about ownership:
-                    # returning without a decision keeps it out of the memo.
-                    return None, ()
-                # The same pairing the live initializer enforces: a version
-                # mark that does not match its schema (a legacy table marked
-                # v2) is refused there, so it must not be recovered here.
-                main_paired = (
-                    main_kind in ("current", "empty")
-                    or (main_kind == "legacy" and main_version < CACHE_SCHEMA_VERSION)
-                )
-                owned = owned and main_version <= CACHE_SCHEMA_VERSION and main_paired
-                if owned and kind == "current":
-                    # Its own size metadata must be valid too, or the live
-                    # open would reject it after recovering the original. Only
-                    # a definitive answer is remembered: an indeterminate read
-                    # failure must not become a permanent refusal.
-                    metadata = _size_metadata_valid(connection)
-                    owned = metadata is True
-                    if owned:
-                        # The pending backfill must not overflow either, and a
-                        # completed v2 cache must have none left: the live open
-                        # would truncate the original before finding out. An
-                        # indeterminate read is not a verdict.
-                        try:
-                            projected = connection.execute(
-                                f"SELECT COALESCE(SUM(CASE WHEN events_bytes = 0 THEN length(CAST(events_json AS BLOB)) ELSE events_bytes END), 0) "
-                                f"FROM {_TABLE}"
-                            ).fetchone()[0]
-                        except sqlite3.Error:
-                            owned = False
-                            metadata = None
-                        else:
-                            pending = _pending_backfill_count(connection) if version == CACHE_SCHEMA_VERSION else 0
-                            if pending is None:
-                                # An indeterminate count is not a verdict.
-                                owned = False
-                                metadata = None
-                            else:
-                                owned = 0 <= int(projected or 0) <= _SQLITE_INT_MAX and pending == 0
-            finally:
-                connection.close()
-            if not owned and metadata is not None:
-                # Definitive for this file state, unlike an I/O failure.
-                self._remember_negative(signature)
-            return owned, signature
-        except (OSError, sqlite3.Error, ValueError):
+        exit_code = self._run_child(_RECOVER_BOOTSTRAP, repr(signature))
+        if exit_code is None:
             return None, ()
-        finally:
-            shutil.rmtree(scratch, ignore_errors=True)
+        if exit_code == 0:
+            return True, signature
+        self._remember_negative(signature)
+        return False, signature
 
     def _classify_in_child(self) -> str:
         if self.path is None:
