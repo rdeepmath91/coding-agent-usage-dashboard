@@ -98,8 +98,9 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
 
     Must only run in a process that holds no SQLite locks: closing any file
     descriptor for a locked file releases this process's POSIX locks on it.
-    Each sidecar format has a recognizable header, so unrelated files can be
-    refused before SQLite would delete or overwrite them.
+    Each sidecar format is checked for a structurally possible header, not just
+    a prefix, so unrelated files are refused before SQLite would delete or
+    overwrite them.
     """
     sidecar = str(database) + suffix
     try:
@@ -118,12 +119,26 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
         # A complete database where a sidecar should be: not ours.
         return False
     if suffix == "-wal":
-        return int.from_bytes(head[0:4], "big") in _WAL_MAGICS
+        if len(head) < 32 or int.from_bytes(head[0:4], "big") not in _WAL_MAGICS:
+            return False
+        page_size = int.from_bytes(head[8:12], "big")
+        # The header is 32 bytes and each frame is 24 bytes plus one page.
+        return page_size >= 512 and (size - 32) % (24 + page_size) == 0
     if suffix == "-journal":
-        return head[:8] == _ROLLBACK_JOURNAL_MAGIC
-    # -shm: the wal-index header starts with iVersion in native byte order.
+        # A rollback journal starts with its magic, or with zeros when the
+        # header is written lazily (PERSIST mode, interrupted initialization).
+        return head[:8] == _ROLLBACK_JOURNAL_MAGIC or head[:8] == b"\x00" * 8
+    # -shm: a full wal-index, whose header starts with iVersion in native
+    # byte order and whose szPage field is a valid SQLite page size.
+    if size < 32768 or size % 32768:
+        return False
     version = head[0:4]
-    return int.from_bytes(version, "little") == _WAL_INDEX_VERSION or int.from_bytes(version, "big") == _WAL_INDEX_VERSION
+    version_value = int.from_bytes(version, "little")
+    if version_value != _WAL_INDEX_VERSION and int.from_bytes(version, "big") != _WAL_INDEX_VERSION:
+        return False
+    # szPage is a 16-bit field at offset 14, in native byte order.
+    page_size = int.from_bytes(head[14:16], "little")
+    return page_size >= 512 and page_size <= 65536 and page_size % 512 == 0 and page_size & (page_size - 1) == 0
 
 
 def _page_size_of(header: bytes) -> int:
@@ -185,6 +200,12 @@ def _classify_copy(source: str, scratch: str) -> int:
     Returns 1 when the schema is ours, 0 when it is not, and 3 when the source
     holds a schema version newer than this code understands.
     """
+    # Sidecars belonging to something else must be refused before anything
+    # opens the database: even a read-only SQLite open can overwrite an
+    # unrelated -shm/-wal and delete a -journal.
+    for suffix in ("-wal", "-shm", "-journal"):
+        if os.path.lexists(source + suffix) and not _sidecar_belongs_to(Path(source), suffix):
+            return 0
     uri = f"file:{quote(source)}?mode=ro"
     try:
         connection = sqlite3.connect(uri, uri=True, timeout=0.1)
@@ -193,30 +214,15 @@ def _classify_copy(source: str, scratch: str) -> int:
     try:
         connection.execute("PRAGMA busy_timeout=100")
         version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-        kind = _classify_schema(connection)
-        image = bytearray(connection.serialize())
-    except (sqlite3.Error, ValueError, AttributeError):
-        return 0
-    finally:
-        connection.close()
-    if version > CACHE_SCHEMA_VERSION:
-        return _CHILD_FUTURE_EXIT
-    if kind is None:
-        return 0
-    # The image stays in WAL mode, which an in-memory connection cannot use;
-    # a rollback-journal image is what the classifier inspects (schema and
-    # pragmas only, no data reads).
-    if len(image) > 20:
-        image[18] = 1
-        image[19] = 1
-    memory = sqlite3.connect(":memory:")
-    try:
-        memory.deserialize(bytes(image))
-        return 1 if _classify_schema(memory) is not None else 0
+        if version > CACHE_SCHEMA_VERSION:
+            return _CHILD_FUTURE_EXIT
+        # Classify the read-only view directly: no image copy, so memory use
+        # does not scale with the database size.
+        return 1 if _classify_schema(connection) is not None else 0
     except (sqlite3.Error, ValueError):
         return 0
     finally:
-        memory.close()
+        connection.close()
 
 
 def _preflight_child_main(source: str) -> int:
@@ -565,7 +571,7 @@ class CodexRolloutCache:
         self._entry_count = 0
         self._event_bytes = 0
         self._data_version_seen: int | None = None
-        self._preflight_accepted = False
+        self._open_guard: sqlite3.Connection | None = None
         self.path: Path | None = None
         if not path:
             return
@@ -605,14 +611,6 @@ class CodexRolloutCache:
                         self.path = None
                         return
             if exists:
-                # Sidecars belonging to something else must be refused before
-                # anything opens the database: even a read-only SQLite open can
-                # overwrite an unrelated -shm/-wal and delete a -journal.
-                for suffix in ("-wal", "-shm", "-journal"):
-                    sidecar = str(self.path) + suffix
-                    if os.path.lexists(sidecar) and not _sidecar_belongs_to(self.path, suffix):
-                        self.path = None
-                        return
                 signature_at_preflight = _signature(self.path)
                 verdict = self._preflight()
                 if verdict != "owned":
@@ -635,18 +633,38 @@ class CodexRolloutCache:
             # A commit between preflight and the live open could still turn an
             # accepted database into a future-version one, and a live open would
             # checkpoint it before any pragma could see it. The stat signature
-            # touches nothing; if it changed, preflight's verdict no longer
-            # applies and the open is refused (the next call re-probes). The
-            # SQLite open itself may create -shm/-wal, so only the pre-existing
-            # files are compared.
+            # touches nothing; if it changed (or a sidecar appeared), preflight's
+            # verdict no longer applies and the open is refused (the next call
+            # re-probes). -shm is excluded because readers update it.
+            guard: sqlite3.Connection | None = None
             if exists:
                 before = {entry[0]: entry for entry in signature_at_preflight if entry[1] is not None}
+                # Only files that already existed are compared: the read-only
+                # probe may create an empty -wal and a -shm, and those are
+                # transient SQLite artifacts, not committed state.
                 after = {entry[0]: entry for entry in _signature(self.path) if entry[0] in before}
                 if before != after:
                     self.path = None
                     return
+                # Hold a read-only connection across the read-write open and its
+                # close: SQLite skips the checkpoint-on-close while another
+                # connection is reading, so a concurrent commit cannot be
+                # recovered into the main file even in the last moments.
+                try:
+                    guard = sqlite3.connect(f"file:{quote(str(self.path))}?mode=ro", uri=True, timeout=0.1)
+                except (sqlite3.Error, ValueError):
+                    guard = None
+                if guard is not None:
+                    # The guard may have created -shm/-wal after the privacy
+                    # pass; make them private immediately.
+                    for suffix in ("-wal", "-shm"):
+                        try:
+                            os.chmod(str(self.path) + suffix, 0o600, follow_symlinks=False)
+                        except OSError:
+                            pass
             connection = sqlite3.connect(self.path, timeout=0.1)
             self._connection = connection
+            self._open_guard = guard
             connection.execute("PRAGMA busy_timeout=100")
             # Classify the live handle before chmod or any write: preflight saw a
             # copy, and another process may have changed the file since. The live
@@ -885,6 +903,23 @@ class CodexRolloutCache:
                 connection.close()
             except sqlite3.Error:
                 pass
+        # The guard closes last: while it is open SQLite skips the
+        # checkpoint-on-close for the connection above.
+        guard = self._open_guard
+        self._open_guard = None
+        if guard is not None:
+            try:
+                guard.close()
+            except sqlite3.Error:
+                pass
+            if self.path is not None:
+                # Opening the guard may have created -shm/-wal after the
+                # privacy pass, so make them private now.
+                for suffix in ("-wal", "-shm"):
+                    try:
+                        os.chmod(str(self.path) + suffix, 0o600, follow_symlinks=False)
+                    except OSError:
+                        pass
 
     def _counts(self) -> tuple[int, int] | None:
         """Authoritative entry and byte counts, or None if a row is malformed."""
