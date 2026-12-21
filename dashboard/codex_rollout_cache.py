@@ -84,6 +84,8 @@ _WAL_INDEX_VERSION = 3007000
 _ROLLBACK_JOURNAL_MAGIC = b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7"
 _CHILD_FUTURE_EXIT = 3
 _CHILD_RECOVERY_EXIT = 4
+# A hot-journal check copies the database; refuse anything implausibly large.
+_RECOVERY_COPY_LIMIT_BYTES = 256 * 1024 * 1024
 # SQLite extended result codes for "a hot journal must be rolled back first".
 _SQLITE_READONLY_ROLLBACK = 776
 _SQLITE_BUSY_RECOVERY = 261
@@ -108,9 +110,14 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
     """
     sidecar = str(database) + suffix
     try:
-        size = os.path.getsize(sidecar)
+        info = os.lstat(sidecar)
     except OSError:
         return False
+    # Only a regular file can be a SQLite sidecar: reading a symlink or a device
+    # would touch something that is not this database's file at all.
+    if not stat_module.S_ISREG(info.st_mode):
+        return False
+    size = info.st_size
     if size == 0:
         # An empty sidecar is what a clean close or crash leaves behind.
         return True
@@ -128,15 +135,17 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
         page_size = int.from_bytes(head[8:12], "big")
         if page_size < 512 or page_size > 65536 or page_size & (page_size - 1):
             return False
-        # A non-zero format version must be one SQLite actually writes.
-        if int.from_bytes(head[4:8], "big") not in (0, _WAL_INDEX_VERSION):
+        # The format version is written as a real value; zero is not one SQLite
+        # writes, so such a file is not a WAL.
+        if int.from_bytes(head[4:8], "big") != _WAL_INDEX_VERSION:
             return False
         # The header is 32 bytes and each frame is 24 bytes plus one page. An
-        # interrupted writer can leave a partial trailing frame, which SQLite
-        # itself ignores on recovery, so a complete frame plus a partial one is
-        # accepted rather than requiring an exact multiple.
-        remainder = (size - 32) % (24 + page_size)
-        return size >= 32 and (remainder == 0 or remainder > 24 or (size - 32) // (24 + page_size) > 0)
+        # interrupted writer can leave a partial frame (even the first one),
+        # which SQLite itself ignores on recovery, so only a complete-partial
+        # tail is required rather than an exact multiple.
+        frame_size = 24 + page_size
+        remainder = (size - 32) % frame_size
+        return size >= 32 and (remainder == 0 or (size - 32) // frame_size > 0)
     if suffix == "-journal":
         # A rollback journal starts with its magic, or with zeros when the
         # header is written lazily (PERSIST mode, interrupted initialization).
@@ -257,11 +266,13 @@ def _classify_copy(source: str, scratch: str) -> int:
             return 0
     # An immutable read ignores any WAL or journal and creates no sidecar
     # files, so a cleanly closed database is classified without SQLite
-    # touching anything.
+    # touching anything. A journal may still be hot, though: it is never
+    # trusted from the immutable view alone.
     immutable, _ = _readonly_classify(source, immutable=True)
-    if immutable == 1:
+    pending_journal = os.path.lexists(source + "-journal")
+    if immutable == 1 and not pending_journal:
         return immutable
-    if not (os.path.lexists(source + "-wal") or os.path.lexists(source + "-journal")):
+    if not (os.path.lexists(source + "-wal") or pending_journal):
         # Nothing pending: the immutable view was the whole truth.
         return immutable
     # A pending WAL or journal needs the normal read-only view, which sees
@@ -713,15 +724,14 @@ class CodexRolloutCache:
                 if before != after:
                     self.path = None
                     return
-                # Hold a read-only connection across the read-write open and its
-                # close: SQLite skips the checkpoint-on-close while another
-                # connection is reading, so a concurrent commit cannot be
-                # recovered into the main file even in the last moments.
+                # One read-only connection does double duty: its read makes it a
+                # real reader, so the read-write close skips its checkpoint (a
+                # concurrent commit cannot be recovered into the main file), and
+                # it is the live view used to classify. It is kept for the whole
+                # initialization and closed before any later SQLite call, so
+                # nothing this process does can invalidate a later comparison.
                 try:
                     guard = sqlite3.connect(f"file:{quote(str(self.path))}?mode=ro", uri=True, timeout=0.1)
-                    # SQLite only counts an open connection as a reader once it
-                    # has actually read, and only then does the read-write close
-                    # skip its checkpoint.
                     guard.execute("SELECT COUNT(*) FROM sqlite_schema").fetchone()
                 except (sqlite3.Error, ValueError):
                     if guard is not None:
@@ -740,14 +750,21 @@ class CodexRolloutCache:
             # Classify the live handle before chmod or any write: preflight saw a
             # copy, and another process may have changed the file since. The live
             # view includes WAL content that an immutable read would miss.
-            if _classify_schema(connection) is None:
-                self._disable()
-                return
-            if int(connection.execute("PRAGMA user_version").fetchone()[0]) > CACHE_SCHEMA_VERSION:
-                # A future schema is someone else's file: refuse before any chmod.
+            kind = _classify_schema(connection)
+            if kind is None:
                 self._disable()
                 return
             version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            if version > CACHE_SCHEMA_VERSION:
+                # A future schema is someone else's file: refuse before any chmod.
+                self._disable()
+                return
+            if version == CACHE_SCHEMA_VERSION and kind != "current":
+                # Version 2 must have the current schema; anything else (an empty
+                # or legacy table marked v2) is refused before chmod or a journal
+                # mode change.
+                self._disable()
+                return
             # The guard stays held through the migration: it is what keeps a
             # concurrent commit from being checkpointed into the main file
             # while this connection is still writing. It is released once the
@@ -755,7 +772,7 @@ class CodexRolloutCache:
             if version < CACHE_SCHEMA_VERSION and not self._initialize_schema(connection):
                 self._disable()
                 return
-            if _classify_schema(connection) is None:
+            if _classify_schema(connection) != "current":
                 self._disable()
                 return
             # Everything is verified: only now change permissions.
@@ -819,6 +836,13 @@ class CodexRolloutCache:
         """
         if self.path is None:
             return None
+        try:
+            if os.path.getsize(self.path) > _RECOVERY_COPY_LIMIT_BYTES:
+                # A very large database with a hot journal is almost certainly
+                # not this small cache; refuse rather than copy it on every open.
+                return None
+        except OSError:
+            return None
         scratch = tempfile.mkdtemp(prefix=_PREFLIGHT_PREFIX)
         try:
             Path(scratch, _scratch_marker()).touch()
@@ -827,6 +851,9 @@ class CodexRolloutCache:
             for suffix in ("-wal", "-journal"):
                 sidecar = str(self.path) + suffix
                 if os.path.lexists(sidecar):
+                    # Only regular files: a symlinked sidecar would copy its target.
+                    if os.path.islink(sidecar) or not os.path.isfile(sidecar):
+                        return None
                     shutil.copyfile(sidecar, str(copy) + suffix)
             connection = sqlite3.connect(copy, timeout=0.1)
             try:
@@ -946,11 +973,23 @@ class CodexRolloutCache:
                 # keyed by rowid (a legacy cache may hold NULL paths), each checked
                 # for progress so a stuck batch cannot loop forever.
                 while True:
+                    # Re-validate under the write lock before each batch: a
+                    # concurrent writer may have upgraded or replaced this
+                    # database since the last commit. The initial BEGIN may
+                    # still be open when no repair was needed yet.
+                    if connection.in_transaction:
+                        connection.rollback()
+                    connection.execute("BEGIN IMMEDIATE")
+                    version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+                    if version > CACHE_SCHEMA_VERSION or _classify_schema(connection) is None:
+                        connection.rollback()
+                        return False
                     batch = connection.execute(
                         f"SELECT rowid, length(events_json) FROM {_TABLE} "
                         f"WHERE events_bytes = 0 AND length(events_json) > 0 LIMIT 128"
                     ).fetchall()
                     if not batch:
+                        connection.rollback()
                         break
                     updated_before = connection.total_changes
                     connection.executemany(
@@ -960,10 +999,6 @@ class CodexRolloutCache:
                     connection.commit()
                     if connection.total_changes == updated_before:
                         return False
-                if connection.in_transaction:
-                    # The initial BEGIN is still open when no repair was needed;
-                    # drop its lock before taking a fresh one.
-                    connection.rollback()
                 connection.execute("BEGIN IMMEDIATE")
                 version = int(connection.execute("PRAGMA user_version").fetchone()[0])
                 if version == CACHE_SCHEMA_VERSION:
