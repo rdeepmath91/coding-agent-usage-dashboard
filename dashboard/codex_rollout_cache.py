@@ -129,7 +129,9 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
         with open(sidecar, "rb") as handle:
             head = handle.read(100)
     except OSError:
-        return False
+        # Unreadable is not the same as not ours: say so instead of letting a
+        # transient failure look like a verdict.
+        raise
     if _page_size_of(head):
         # A complete database where a sidecar should be: not ours.
         return False
@@ -143,11 +145,11 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
         # writes, so such a file is not a WAL.
         if int.from_bytes(head[4:8], "big") != _WAL_INDEX_VERSION:
             return False
-        # The header is 32 bytes and each frame is 24 bytes plus one page. An
-        # interrupted writer can leave a partial frame (even the first one),
-        # which SQLite itself ignores on recovery, so anything from the header
-        # plus a frame header upward is accepted.
-        if size < 32 + 24:
+        # Interrupted writers leave partial frames that SQLite itself ignores,
+        # and an interrupted writer can even stop right after the 32-byte
+        # header (before any frame header), which SQLite recovers cleanly. So a
+        # header-only WAL is accepted.
+        if size < 32:
             return False
         # A frame's first field is its page number, which SQLite never writes
         # as zero. There is deliberately no upper bound here: a WAL can hold
@@ -157,24 +159,26 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
             return False
         return True
     if suffix == "-journal":
-        if head[:8] == _ROLLBACK_JOURNAL_MAGIC:
-            return True
-        # PERSIST mode keeps the file and clears its header instead of deleting
-        # it. A fully cleared header is the ordinary case. An interrupted
-        # transaction can leave it partially written, with the first fields zero
-        # and the rest populated, so that form is accepted only when every
-        # remaining field is structurally plausible.
-        if head == b"\x00" * len(head):
-            return True
-        if len(head) < 28 or head[:12] != b"\x00" * 12:
+        # A rollback journal header is magic, page count, nonce, original
+        # database size, sector size, page size. Both forms SQLite leaves are
+        # accepted only when the whole header is structurally possible: a
+        # bare magic (or a zero prefix followed by arbitrary data) is not a
+        # journal, and SQLite would delete the file on the next open.
+        if len(head) < 28:
             return False
         original_pages = int.from_bytes(head[16:20], "big")
         sector_size = int.from_bytes(head[20:24], "big")
         page_size = int.from_bytes(head[24:28], "big")
+        magic = head[:8] == _ROLLBACK_JOURNAL_MAGIC
+        # PERSIST mode clears the header instead of deleting the file, and an
+        # interrupted transaction can leave it partially written: the first
+        # three fields zero, the rest populated.
+        persist = head[:12] == b"\x00" * 12
+        if not magic and not persist:
+            return False
         return (
             original_pages > 0
-            and 512 <= sector_size <= 65536
-            and sector_size % 512 == 0
+            and sector_size in (512, 1024, 2048, 4096, 8192, 16384, 32768, 65536)
             and 512 <= page_size <= 65536
             and page_size % 512 == 0
             and page_size & (page_size - 1) == 0
@@ -679,7 +683,9 @@ def _classify_schema(connection: sqlite3.Connection) -> str | None:
         if columns in _CURRENT_DEFS:
             return "current"
     except sqlite3.Error:
-        return None
+        # Indeterminate: the file could not be read, which is different from a
+        # definitive "not ours" and must not be remembered as one.
+        raise
     return None
 
 
@@ -862,6 +868,18 @@ class CodexRolloutCache:
                         if allowed is None or not allowed(new):
                             self.path = None
                             return
+                # -shm is excluded from the signature (readers update it), but a
+                # reservation is still honored: a -shm hardlinked to a rollout
+                # would be overwritten by SQLite.
+                shm = str(self.path) + "-shm"
+                if os.path.lexists(shm):
+                    try:
+                        if not stat_module.S_ISREG(os.lstat(shm).st_mode) or _aliases(Path(shm), reservation):
+                            self.path = None
+                            return
+                    except OSError:
+                        self.path = None
+                        return
                 # One read-only connection does double duty: its read makes it a
                 # real reader, so the read-write close skips its checkpoint (a
                 # concurrent commit cannot be recovered into the main file), and
@@ -1050,12 +1068,12 @@ class CodexRolloutCache:
             if _signature(self.path) != signature:
                 return None, ()
             connection = sqlite3.connect(copy, timeout=0.1)
+            metadata: bool | None = True
             try:
                 # The recovered copy must itself be a current cache: recovering
                 # a future or foreign database in the original would modify it.
                 version = int(connection.execute("PRAGMA user_version").fetchone()[0])
                 owned = version <= CACHE_SCHEMA_VERSION and _classify_schema(connection) == "current"
-                metadata: bool | None = True
                 if owned:
                     # Its own size metadata must be valid too, or the live
                     # open would reject it after recovering the original. Only
@@ -1222,6 +1240,12 @@ class CodexRolloutCache:
                         f"UPDATE {_TABLE} SET events_bytes = ? WHERE rowid = ?",
                         [(int(size or 0), rowid) for rowid, size in batch],
                     )
+                    # The repaired rows could push the aggregate over the
+                    # integer limit: that is checked before the batch commits,
+                    # so an invalid total is never durable.
+                    if _size_metadata_valid(connection) is not True:
+                        connection.rollback()
+                        return False
                     connection.commit()
                     if connection.total_changes == updated_before:
                         return False
