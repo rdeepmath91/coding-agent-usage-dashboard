@@ -129,6 +129,65 @@ def _wal_checksum(data: bytes, magic: int) -> tuple[int, int]:
 _ZERO_SCAN_LIMIT_BYTES = 4 * 1024 * 1024
 
 
+def _structured_records_ok(sidecar: Path, database: Path) -> bool:
+    """Whether a cleared journal's tail is a real sequence of page records.
+
+    Every record is a 4-byte page number (plausible for this database, and a
+    page-1 record carries the SQLite header) followed by one page, for some
+    valid page size: the journal may predate a page-size change. A final record
+    may be cut short by journal_size_limit, so it is checked as far as it goes.
+    A tail that is not structured this way is refused, and an I/O failure
+    propagates rather than becoming a verdict.
+    """
+    try:
+        db_size = os.lstat(database).st_size
+        with open(database, "rb") as handle:
+            db_page_size = _page_size_of(handle.read(100)) or 4096
+        db_pages = max(1, db_size // db_page_size)
+        with open(sidecar, "rb") as handle:
+            size = os.fstat(handle.fileno()).st_size
+            prefix = handle.read(min(size, 65536))
+        # The records follow the zeroed header: find where the first record
+        # can start (a sector boundary, since a page number may have leading
+        # zero bytes) and require everything before it to be zero padding.
+        first_nonzero = 0
+        while first_nonzero < len(prefix) and prefix[first_nonzero] == 0:
+            first_nonzero += 1
+        start = first_nonzero - first_nonzero % 512
+        if prefix[:start].count(0) != start:
+            return False
+        for page_size in sorted({db_page_size, *_SECTOR_SIZES}):
+            if not 512 <= page_size <= 65536:
+                continue
+            if _records_ok(sidecar, size, start, page_size + 8, db_pages):
+                return True
+        return False
+    except FileNotFoundError:
+        return False
+
+
+def _records_ok(sidecar: Path, size: int, start: int, stride: int, db_pages: int) -> bool:
+    """Whether everything from start parses as one run of page records."""
+    position = start
+    count = 0
+    with open(sidecar, "rb") as handle:
+        while position < size:
+            handle.seek(position)
+            number = handle.read(4)
+            if len(number) < 4:
+                return count > 0
+            page_number = int.from_bytes(number, "big")
+            if not 1 <= page_number <= db_pages + 1024:
+                return False
+            if page_number == 1:
+                available = handle.read(16)
+                if available and available != b"SQLite format 3\x00"[: len(available)]:
+                    return False
+            count += 1
+            position += stride
+    return count > 0
+
+
 def _zero_padding(sidecar: Path, offset: int) -> bool:
     """Whether everything after offset is zero, bounded while reading.
 
@@ -284,9 +343,10 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
             # A clean PERSIST leftover: its whole header is zero, and
             # journal_size_limit can truncate it below a full header. SQLite
             # treats a zeroed magic as "not hot" and never replays the file,
-            # so whatever records it retains are stale and harmless: the file
-            # is a leftover of this database's own journal, not foreign data.
-            return True
+            # but a WAL switch still deletes it, so unrelated content behind
+            # the header must not be accepted: the tail is zero padding or
+            # structured records.
+            return _zero_padding(Path(sidecar), len(head)) or _structured_records_ok(Path(sidecar), database)
         if len(head) < 28:
             return False
         original_pages = int.from_bytes(head[16:20], "big")
@@ -576,7 +636,8 @@ def _classify_copy(source: str, scratch: str) -> int:
     # touching anything. A journal may still be hot, though: it is never
     # trusted from the immutable view alone.
     immutable, _ = _readonly_classify(source, immutable=True)
-    pending_journal = os.path.lexists(source + "-journal")
+    # A journal with no content is not pending: SQLite has nothing to replay.
+    pending_journal = os.path.lexists(source + "-journal") and os.lstat(source + "-journal").st_size > 0
     if immutable == 1 and pending_journal:
         # A PERSIST-mode journal is a legitimate part of a cache that keeps its
         # header between transactions, and a read-only open would not change
@@ -587,13 +648,18 @@ def _classify_copy(source: str, scratch: str) -> int:
             # Only the header is needed; never read a multi-gigabyte journal.
             with open(source + "-journal", "rb") as handle:
                 journal_head = handle.read(16)
+                journal_size = os.fstat(handle.fileno()).st_size
         except OSError:
             journal_head = b""
+            journal_size = -1
+        # An empty journal is not hot: SQLite has nothing to roll back and
+        # ignores it entirely.
+        empty_journal = journal_size == 0
         zero_header = len(journal_head) > 0 and journal_head == b"\x00" * len(journal_head)
         # Also when only part of the header was cleared: PERSIST mode zeroes it
         # field by field, and an interrupted transaction can leave a mix.
         partial_zero = len(journal_head) >= 12 and journal_head[:12] == b"\x00" * 12
-        if (zero_header or partial_zero) and _readonly_is_owned(source):
+        if (empty_journal or zero_header or partial_zero) and _readonly_is_owned(source):
             return immutable
     if immutable == 1 and not pending_journal:
         return immutable
@@ -1681,24 +1747,25 @@ class CodexRolloutCache:
                 if stat_module.S_ISLNK(info.st_mode) or not stat_module.S_ISREG(info.st_mode):
                     # A symlinked sidecar would chmod an unrelated target.
                     return False
-                if stat_module.S_IMODE(info.st_mode) != 0o600:
-                    pending.append(candidate)
+                mode = stat_module.S_IMODE(info.st_mode)
+                if mode != 0o600:
+                    pending.append((candidate, mode))
             except OSError:
                 return False
         changed = []
-        for candidate in pending:
+        for candidate, original_mode in pending:
             try:
                 # Only when needed: a chmod changes ctime, which is part of the
                 # identity a concurrent opener compares against.
                 os.chmod(candidate, 0o600, follow_symlinks=False)
-                changed.append(candidate)
+                changed.append((candidate, original_mode))
             except OSError:
-                # All or nothing: restore what was already tightened, so a
-                # refused cache is not left partially chmodded. (Tightening
-                # again after an error is the safe direction to fail in.)
-                for done in changed:
+                # All or nothing: restore each file's own original mode, so a
+                # refused cache is left exactly as it was found (never more
+                # permissive than before).
+                for done, mode in changed:
                     try:
-                        os.chmod(done, 0o640, follow_symlinks=False)
+                        os.chmod(done, mode, follow_symlinks=False)
                     except OSError:
                         pass
                 return False

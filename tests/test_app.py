@@ -3093,22 +3093,38 @@ class DashboardApiTests(unittest.TestCase):
             self.assertFalse(cache_path.exists(), suffix)
 
     def test_codex_rollout_cache_accepts_cleared_persist_journal_with_records(self):
-        # A cleared PERSIST header is SQLite's "not hot" marker: it never
-        # replays the file, so stale records behind it are that database's own
-        # leftover and must not disable the cache.
+        # A cleared PERSIST header is SQLite's "not hot" marker, but the file
+        # is still deleted on a WAL switch: a genuine retained-record journal
+        # must be accepted, while unrelated content behind the header is not.
         cache_path = Path(self.tmpdir.name) / "cleared.sqlite3"
         cache = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
         try:
             self.assertIsNotNone(cache._connection)
         finally:
             cache.close()
+        conn = sqlite3.connect(cache_path)
+        try:
+            conn.execute("PRAGMA journal_mode=PERSIST")
+            conn.execute("PRAGMA user_version=2")
+            conn.commit()
+        finally:
+            conn.close()
         journal = Path(str(cache_path) + "-journal")
-        journal.write_bytes(bytes(512) + (1).to_bytes(4, "big") + b"stale page".ljust(4092, b"\x00"))
+        self.assertTrue(journal.exists())
+        self.assertTrue(journal.read_bytes().startswith(bytes(512)))
         reopened = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
         try:
             self.assertIsNotNone(reopened._connection)
         finally:
             reopened.close()
+        # Unrelated text behind a zero prefix is not this journal's leftover.
+        journal.write_bytes(bytes(200) + b"unrelated document")
+        refused = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
+        try:
+            self.assertIsNone(refused._connection)
+        finally:
+            refused.close()
+        self.assertEqual(journal.read_bytes(), bytes(200) + b"unrelated document")
 
     def test_codex_rollout_cache_refuses_when_reservation_is_uncertain(self):
         cache_path = Path(self.tmpdir.name) / "uncertain.sqlite3"
