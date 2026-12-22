@@ -621,52 +621,53 @@ def codex_records(
         config.CURSOR_STATE_PATH,
     ):
         # The dashboard reads these sources as file: URIs
-        # (sqlite3.connect(f"file:{path}?mode=ro", uri=True)): SQLite first
-        # percent-decodes the path (so "Open%20Code.db" opens "Open Code.db"),
-        # then resolves it as a filesystem path. Decoding before resolution is
-        # what mirrors that order; decoding afterwards would reserve the wrong
-        # name whenever an escape or a symlink is involved.
-        try:
-            decoded_configured = urllib.parse.unquote(configured, errors="strict")
-        except (UnicodeDecodeError, ValueError, MemoryError):
-            # Undecodable or unallocatable: an unidentifiable source disables
-            # caching for this load, never the source itself.
-            all_sources_resolved = False
-            continue
-        # In a file: URI the filename ends at the first "#" or "?" (everything
-        # after it is a fragment or query), while a literal file can contain
-        # those characters. Reserve the truncated spelling too, so neither
-        # interpretation can alias a source sidecar.
-        delimited = []
+        # (sqlite3.connect(f"file:{path}?mode=ro", uri=True)). SQLite cuts the
+        # filename at the first RAW "#" or "?" (before percent-decoding), then
+        # percent-decodes it, then resolves it as a filesystem path. So
+        # "real.db?mode=ro#frag" opens real.db, and "alias.db#frag" opens
+        # alias.db (a symlink target is only followed afterwards). Mirror that
+        # order exactly: split first, decode second, resolve third.
+        candidates = [configured]
         for delimiter in ("#", "?"):
-            if delimiter in decoded_configured:
-                delimited = [decoded_configured.split(delimiter, 1)[0]]
+            if delimiter in configured and configured.split(delimiter, 1)[0] != configured:
+                candidates.append(configured.split(delimiter, 1)[0])
                 break
-        try:
-            # strict=True: an unresolvable component (an EIO, a symlink loop)
-            # must be an error, not a silently echoed path (non-strict
-            # realpath returns the input unchanged on an EIO, leaving the
-            # real sidecars unreserved).
-            spellings = [os.path.realpath(decoded_configured, strict=True)]
-        except FileNotFoundError:
-            # A missing source cannot be fully resolved, but its existing
-            # prefix can: 'link/../source.db' is NOT 'source.db' when link is
-            # a symlink, because '..' applies after resolution. Reserve both
-            # the resolved-prefix spelling and the lexical one, so neither
-            # interpretation can alias a source sidecar.
+        spellings: list[str] = []
+        unresolved = False
+        for candidate in dict.fromkeys(candidates):
             try:
-                spellings = _missing_source_spellings(decoded_configured)
-            except (OSError, ValueError, RecursionError):
-                # abspath or the prefix walk failed (a removed working
-                # directory): an unidentifiable source disables caching.
-                all_sources_resolved = False
+                decoded_configured = urllib.parse.unquote(candidate, errors="strict")
+            except (UnicodeDecodeError, ValueError, MemoryError):
+                # Undecodable or unallocatable: an unidentifiable source
+                # disables caching for this load, never the source itself.
+                unresolved = True
                 continue
-        except (OSError, ValueError, RecursionError):
-            # A source whose identity is unknown might be aliased: caching is
-            # skipped for this load rather than risking its sidecars.
+            try:
+                # strict=True: an unresolvable component (an EIO, a symlink
+                # loop) must be an error, not a silently echoed path
+                # (non-strict realpath returns the input unchanged on an EIO,
+                # leaving the real sidecars unreserved).
+                spellings.append(os.path.realpath(decoded_configured, strict=True))
+            except FileNotFoundError:
+                # A missing source cannot be fully resolved, but its existing
+                # prefix can: 'link/../source.db' is NOT 'source.db' when link
+                # is a symlink, because '..' applies after resolution. Reserve
+                # both the resolved-prefix spelling and the lexical one, so
+                # neither interpretation can alias a source sidecar.
+                try:
+                    spellings.extend(_missing_source_spellings(decoded_configured))
+                except (OSError, ValueError, RecursionError):
+                    # abspath or the prefix walk failed (a removed working
+                    # directory): an unidentifiable source disables caching.
+                    unresolved = True
+            except (OSError, ValueError, RecursionError):
+                # A source whose identity is unknown might be aliased: caching
+                # is skipped for this load rather than risking its sidecars.
+                unresolved = True
+        if unresolved:
             all_sources_resolved = False
             continue
-        for spelling in dict.fromkeys([*spellings, *delimited]):
+        for spelling in dict.fromkeys(spellings):
             source_paths.append(spelling)
             source_paths.extend(f"{spelling}{suffix}" for suffix in ("-wal", "-shm", "-journal"))
     reserved = (

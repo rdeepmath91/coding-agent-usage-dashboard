@@ -3204,10 +3204,15 @@ class CodexRolloutCache:
                 payload = cached[5]
                 # The cap is on encoded bytes: multi-byte text can be far larger
                 # on disk and in memory than its character count suggests.
-                if (
-                    not isinstance(payload, str)
-                    or len(payload.encode("utf-8", "surrogatepass")) > MAX_EVENT_CACHE_BYTES
-                ):
+                try:
+                    oversized = not isinstance(payload, str) or (
+                        len(payload.encode("utf-8", "surrogatepass")) > MAX_EVENT_CACHE_BYTES
+                    )
+                except MemoryError:
+                    # Encoding a huge payload can itself fail: a cache-only
+                    # cost, so drop the row and parse directly.
+                    oversized = True
+                if oversized:
                     # A tampered or corrupt row must not be decoded past the cap.
                     self._delete(cache_key)
                 else:
@@ -3221,7 +3226,13 @@ class CodexRolloutCache:
                         # failing the whole source.
                         self._delete(cache_key)
                     else:
-                        if _is_cached_events(events):
+                        try:
+                            valid = _is_cached_events(events)
+                        except MemoryError:
+                            # Validating is cache-only work too: drop the row
+                            # and fall through to the direct parse.
+                            valid = False
+                        if valid:
                             return events
                         # A rejected decode must not stay referenced during the
                         # reparse below: under memory pressure it would make
@@ -3275,22 +3286,22 @@ class CodexRolloutCache:
         try:
             events_json = json.dumps(events, separators=(",", ":"), ensure_ascii=True)
         except (TypeError, ValueError):
-            self._delete(cache_key)
+            self._delete(cache_key, only_if_changed_since=signature)
             return events
         except MemoryError:
             # Serializing a huge valid result is a cache-only cost: return the
             # parsed events rather than failing the source.
-            self._delete(cache_key)
+            self._delete(cache_key, only_if_changed_since=signature)
             return events
         if len(events_json) > MAX_EVENT_CACHE_BYTES:
-            self._delete(cache_key)
+            self._delete(cache_key, only_if_changed_since=signature)
             return events
         try:
             self._store(cache_key, signature, events_json)
         except MemoryError:
             # Storing is best-effort: a failed allocation there must not
             # discard an already parsed result.
-            self._delete(cache_key)
+            self._delete(cache_key, only_if_changed_since=signature)
         return events
 
     def close(self) -> None:
