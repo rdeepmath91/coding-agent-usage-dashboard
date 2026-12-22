@@ -576,7 +576,16 @@ def codex_records(
         config.CURSOR_STATE_PATH,
     ):
         try:
-            resolved = os.path.realpath(configured)
+            # strict=True: an unresolvable component (an EIO, a symlink loop)
+            # must be an error, not a silently echoed path (non-strict
+            # realpath returns the input unchanged on an EIO, leaving the
+            # real sidecars unreserved).
+            resolved = os.path.realpath(configured, strict=True)
+        except FileNotFoundError:
+            # A source that does not exist cannot be aliased: reserve its
+            # spelling anyway, and keep caching.
+            source_paths.append(os.path.abspath(configured))
+            continue
         except (OSError, ValueError, RecursionError):
             # A source whose identity is unknown might be aliased: caching is
             # skipped for this load rather than risking its sidecars.

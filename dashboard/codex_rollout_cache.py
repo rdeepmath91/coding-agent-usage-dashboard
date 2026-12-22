@@ -242,7 +242,9 @@ def _shm_header_ok(path: Path, head: bytes, size: int, db_page_size: int = 0) ->
             while remaining > 0 and scanned < _ZERO_SCAN_LIMIT_BYTES:
                 chunk = handle.read(min(65536, remaining, _ZERO_SCAN_LIMIT_BYTES - scanned))
                 if not chunk:
-                    break
+                    # A premature EOF: bytes are unexamined, so they are not
+                    # proven zero. Fail closed instead of accepting the tail.
+                    return False
                 remaining -= len(chunk)
                 scanned += len(chunk)
                 if chunk.count(0) != len(chunk):
@@ -453,11 +455,19 @@ def _main_header(database: Path) -> bytes | None:
         except OSError:
             continue
         try:
-            return os.read(descriptor, 100)
+            size = os.fstat(descriptor).st_size
+            header = os.read(descriptor, 100)
         except OSError:
             return None
         finally:
             os.close(descriptor)
+        # A short read of a file that is at least 100 bytes long is a read
+        # failure, not content: treating it as the header would make the page
+        # size look unknown-or-different and could authorize an unprovable
+        # sidecar. Only a genuinely tiny file may return fewer bytes.
+        if len(header) < min(size, 100):
+            return None
+        return header
     return None
 
 
@@ -589,6 +599,7 @@ def _bounded_copy(source: Path, destination: Path, budget: int) -> int | None:
     if budget <= 0:
         return None
     copied = 0
+    expected = None if key is None else key[2]
     try:
         with open(source, "rb") as reader, open(destination, "wb") as writer:
             while copied < budget:
@@ -596,7 +607,14 @@ def _bounded_copy(source: Path, destination: Path, budget: int) -> int | None:
                 if not chunk:
                     # No more data within the budget: only a complete source
                     # counts, so check for a byte beyond it (reader still open).
-                    return copied if not reader.read(1) else None
+                    if reader.read(1):
+                        return None
+                    # A premature EOF (an injected or transient error that
+                    # reads as empty) must not pass as a complete copy: the
+                    # copied length has to match the size observed up front.
+                    if expected is not None and copied != expected:
+                        return None
+                    return copied
                 writer.write(chunk)
                 copied += len(chunk)
             # The budget is exhausted: a source larger than it is incomplete.
@@ -1628,8 +1646,11 @@ class CodexRolloutCache:
                 return
             # A "file:..." path is a SQLite URI on builds with USE_URI: SQLite
             # would open a different filename than the one checked and
-            # reserved here. Only a plain filesystem path is accepted.
-            if expanded.startswith("file:"):
+            # reserved here. Only a plain filesystem path is accepted, and the
+            # normalized name is what SQLite sees, so check that ("./file:x"
+            # normalizes to "file:x").
+            normalized = os.path.normpath(expanded)
+            if normalized.startswith("file:") or expanded.startswith("file:"):
                 return
             self.path = Path(expanded)
             if self.path.is_symlink():
@@ -1661,7 +1682,15 @@ class CodexRolloutCache:
                     # names a source rollout: writing there would destroy it.
                     self.path = None
                     return
-            exists = self.path.exists()
+            try:
+                exists = os.lstat(self.path) is not None
+            except FileNotFoundError:
+                exists = False
+            except OSError:
+                # An unreadable main path is not an absent one: refuse rather
+                # than treat it as permission to create over it.
+                self.path = None
+                return
             signature_at_preflight: tuple = ()
             shm_at_preflight: tuple | None = None
             if exists and os.path.getsize(self.path) == 0:
@@ -1756,7 +1785,15 @@ class CodexRolloutCache:
             # created (or replaced) in between must be classified afresh, not
             # adopted with its sidecars unchecked. A path that is still absent
             # is unaffected, so a fresh creation proceeds.
-            exists = self.path.exists()
+            try:
+                exists = os.lstat(self.path) is not None
+            except FileNotFoundError:
+                exists = False
+            except OSError:
+                # An unreadable main path is not an absent one: refuse rather
+                # than treat it as permission to create over it.
+                self.path = None
+                return
             if exists and not signature_at_preflight:
                 # It appeared while we waited: no preflight verdict covers it.
                 self.path = None
@@ -2949,6 +2986,13 @@ class CodexRolloutCache:
         except sqlite3.Error:
             self._disable()
             return self._parse_safely(source_path, parser)
+        if cached is not None and len(cached[5] or b"") > MAX_EVENT_CACHE_BYTES:
+            # Checked here, after fetchone (SQLite materializes the row), but
+            # before any JSON decode: a corrupt oversized payload is deleted
+            # rather than parsed. The row transfer itself is bounded by the
+            # store's own size limit.
+            self._delete(cache_key)
+            cached = None
 
         if cached is not None and tuple(cached[:5]) == signature:
             cached_at = cached[6]
