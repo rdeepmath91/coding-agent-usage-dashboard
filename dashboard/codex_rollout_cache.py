@@ -116,6 +116,9 @@ _MAX_MKDIR_DEPTH = 64
 # The smallest possible wal-index header+page: anything below was not a usable
 # wal-index, so a guard-grown file of that size can be truncated back exactly.
 _WAL_INDEX_MIN_BYTES = 32768
+# A pre-existing cleared journal is snapshotted only up to this size; a larger
+# one is left untouched (the open is refused rather than losing it).
+_JOURNAL_SNAPSHOT_LIMIT = 1024 * 1024
 # How long an opener waits for another process's cache initialization before
 # giving up and parsing without the cache. The whole Codex load has a 2 s
 # worker budget by default, so this must stay a small fraction of it: waiting
@@ -309,8 +312,12 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
             return False
         # The WAL declares the page size of the database it belongs to: one
         # that disagrees belongs to a different database (and accepting it
-        # would let SQLite delete it on close).
-        db_page_size = _page_size_of(_main_header(database))
+        # would let SQLite delete it on close). An unreadable main header is
+        # not a wildcard: without the page size, ownership is unprovable.
+        main_header = _main_header(database)
+        if main_header is None:
+            return False
+        db_page_size = _page_size_of(main_header)
         if db_page_size and page_size != db_page_size:
             return False
         # The format version is written as a real value; zero is not one SQLite
@@ -428,8 +435,13 @@ def _header_open_flags() -> tuple[int, ...]:
     return (os.O_RDONLY | _NOFOLLOW | _NOATIME, os.O_RDONLY | _NOFOLLOW)
 
 
-def _main_header(database: Path) -> bytes:
-    """The first bytes of the main database, or empty when unreadable."""
+def _main_header(database: Path) -> bytes | None:
+    """The first bytes of the main database, or None when unreadable.
+
+    None is distinct from empty bytes: a short read of a tiny file is real
+    content, but an I/O error means the page size is unknown, and callers
+    must refuse rather than treat it as a wildcard.
+    """
     for flags in _header_open_flags():
         try:
             descriptor = os.open(database, flags)
@@ -438,14 +450,14 @@ def _main_header(database: Path) -> bytes:
         try:
             return os.read(descriptor, 100)
         except OSError:
-            return b""
+            return None
         finally:
             os.close(descriptor)
-    return b""
+    return None
 
 
-def _page_size_of(header: bytes) -> int:
-    if len(header) < 100 or header[:16] != b"SQLite format 3\x00":
+def _page_size_of(header: bytes | None) -> int:
+    if not header or len(header) < 100 or header[:16] != b"SQLite format 3\x00":
         return 0
     page_size = int.from_bytes(header[16:18], "big")
     return 65536 if page_size == 1 else page_size
@@ -1578,6 +1590,19 @@ class CodexRolloutCache:
             if info is not None and not stat_module.S_ISREG(info.st_mode):
                 self.path = None
                 return
+            if info is not None and info.st_size > 0:
+                # A nonempty file without an SQLite header (even one byte) is
+                # not a database: SQLite would report it as empty and then
+                # overwrite it. Only a real header can be empty-and-ours.
+                try:
+                    with open(self.path, "rb") as handle:
+                        head = handle.read(16)
+                except OSError:
+                    self.path = None
+                    return
+                if head != b"SQLite format 3\x00":
+                    self.path = None
+                    return
             reservation = _reserve(reserved_paths)
             for candidate in (
                 self.path,
@@ -1710,6 +1735,11 @@ class CodexRolloutCache:
                 # bytes are kept here (before the guard) to put it back on a
                 # refusal. Only a small journal is read, never a huge one.
                 self._journal_before = self._snapshot_journal()
+                if self._journal_needs_preserving():
+                    # A cleared journal we could not snapshot would be deleted
+                    # by the setup below: skip caching instead of losing it.
+                    self.path = None
+                    return
             guard: sqlite3.Connection | None = None
             if exists:
                 before = {entry[0]: entry for entry in signature_at_preflight}
@@ -2426,22 +2456,50 @@ class CodexRolloutCache:
         but a journal-mode switch or a guard close deletes it, so a refusal
         should put it back. A real hot journal is never reinstalled: SQLite
         recovers it, and restoring it afterwards would invalidate the
-        recovered database. A snapshot failure returns None and the journal is
-        left to SQLite, which never deletes a hot one without recovering it.
+        recovered database.
+
+        None means either "no journal" or "a journal that could not be read":
+        the caller tells those apart with _journal_needs_preserving, which
+        refuses the open when a journal exists that this snapshot cannot
+        preserve.
         """
         assert self.path is not None
         path = str(self.path) + "-journal"
         try:
             info = os.lstat(path)
-            if not stat_module.S_ISREG(info.st_mode) or info.st_size > 64 * 1024:
+            if not stat_module.S_ISREG(info.st_mode) or info.st_size > _JOURNAL_SNAPSHOT_LIMIT:
                 return None
             with open(path, "rb") as handle:
-                data = handle.read(64 * 1024)
+                data = handle.read(_JOURNAL_SNAPSHOT_LIMIT + 1)
         except OSError:
             return None
-        if data != b"\x00" * len(data):
+        if len(data) != info.st_size or data != b"\x00" * len(data):
             return None
         return data, stat_module.S_IMODE(info.st_mode)
+
+    def _journal_needs_preserving(self) -> bool:
+        """Whether a cleared journal exists that the snapshot could not keep."""
+        assert self.path is not None
+        if self._journal_before is not None:
+            return False
+        path = str(self.path) + "-journal"
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            # Unreadable is not absent: do not touch a file we cannot see.
+            return True
+        if info.st_size == 0:
+            return False
+        try:
+            with open(path, "rb") as handle:
+                head = handle.read(1)
+        except OSError:
+            return True
+        # A non-all-zero journal is hot: SQLite recovers it rather than
+        # deleting it, so only a cleared one needs our snapshot.
+        return head == b"\x00"
 
     def _restore_journal(self) -> None:
         """Put a pre-existing journal back if the setup removed it."""
@@ -2529,10 +2587,13 @@ class CodexRolloutCache:
                     # never a mode the file did not have.
                     pass
         # A guard probe can also create sidecars that did not exist before.
-        # The whole setup section holds the init lock, so an unrecorded one
-        # here can only be this attempt's artifact. Remove a -shm that is a
-        # plain, unshared wal-index of this database's page size, and a -wal
-        # only when it is empty (an interrupted setup can leave the pair).
+        # Removing them is risky: another process may be using them right now
+        # (the directory flock does not exclude independent SQLite connections),
+        # and unlinking a live WAL/-shm pair splits SQLite's locking domain so
+        # two connections can both commit and one commit is lost. So a
+        # guard-created sidecar is only removed when its partner is gone too
+        # (the pair is then provably unused): a -wal only when empty and with no
+        # -shm, and a -shm only when there is no nonempty -wal.
         recorded = {suffix for suffix, _, _ in modes_before}
         page_size = self._page_size_before
         for suffix in ("-shm", "-wal"):
@@ -2548,12 +2609,17 @@ class CodexRolloutCache:
             if suffix == "-wal":
                 if info.st_size:
                     continue
-                # An empty WAL next to a -shm is a consistent pair that SQLite
-                # leaves after an interrupted WAL setup, so it is kept as one:
-                # only remove the WAL when no -shm remains.
                 if _sidecar_exists(str(self.path) + "-shm"):
                     continue
             else:
+                wal_info = None
+                try:
+                    wal_info = os.lstat(str(self.path) + "-wal")
+                except OSError:
+                    pass
+                if wal_info is not None and wal_info.st_size:
+                    # A nonempty WAL needs its wal-index: leave the pair.
+                    continue
                 try:
                     with open(path, "rb") as handle:
                         head = handle.read(128)
