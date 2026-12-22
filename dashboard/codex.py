@@ -628,10 +628,12 @@ def codex_records(
         # alias.db (a symlink target is only followed afterwards). Mirror that
         # order exactly: split first, decode second, resolve third.
         candidates = [configured]
-        for delimiter in ("#", "?"):
-            if delimiter in configured and configured.split(delimiter, 1)[0] != configured:
-                candidates.append(configured.split(delimiter, 1)[0])
-                break
+        # The earliest of either delimiter ends the filename, not "#" first:
+        # in "real.db?mode=ro#frag" the query starts at "?", so the file is
+        # "real.db", not "real.db?mode=ro".
+        cut = min((configured.find(d) for d in ("#", "?") if d in configured), default=-1)
+        if cut > 0:
+            candidates.append(configured[:cut])
         spellings: list[str] = []
         unresolved = False
         for candidate in dict.fromkeys(candidates):
@@ -647,7 +649,12 @@ def codex_records(
                 # loop) must be an error, not a silently echoed path
                 # (non-strict realpath returns the input unchanged on an EIO,
                 # leaving the real sidecars unreserved).
-                spellings.append(os.path.realpath(decoded_configured, strict=True))
+                resolved = os.path.realpath(decoded_configured, strict=True)
+                # SQLite resolves the name for its main file but creates
+                # sidecars beside the name as given (alias.db-journal next to a
+                # symlink alias.db), so both spellings must be reserved.
+                lexical = os.path.abspath(decoded_configured)
+                spellings.extend(dict.fromkeys([resolved, lexical]))
             except FileNotFoundError:
                 # A missing source cannot be fully resolved, but its existing
                 # prefix can: 'link/../source.db' is NOT 'source.db' when link
