@@ -210,7 +210,7 @@ def _zero_padding(sidecar: Path, offset: int) -> bool:
         return False
 
 
-def _shm_header_ok(path: Path, head: bytes, size: int, db_page_size: int = 0) -> bool:
+def _shm_header_ok(path: Path, head: bytes, size: int, db_page_size: int = 0, wal_salt: bytes | None = None) -> bool:
     """Whether a -shm file looks like a wal-index rather than an unrelated file.
 
     The wal-index header is iVersion, unused, iChange, unused, szPage, then
@@ -261,9 +261,33 @@ def _shm_header_ok(path: Path, head: bytes, size: int, db_page_size: int = 0) ->
         page_size = 65536
     if not (512 <= page_size <= 65536 and page_size % 512 == 0 and page_size & (page_size - 1) == 0):
         return False
+    # The wal-index header carries the WAL's salt at 32:40 (two big-endian
+    # integers), copied from the WAL header's 16:24. A mismatch proves the
+    # index belongs to a different WAL, whatever the page size says.
+    if wal_salt is not None and len(head) >= 40 and head[32:40] != b"\x00" * 8:
+        if head[32:40] != wal_salt:
+            return False
     # The wal-index names the page size of the database it belongs to: an
     # unrelated -shm names a different one.
     return db_page_size == 0 or page_size == db_page_size
+
+
+def _wal_salt(database: Path) -> bytes | None:
+    """The WAL header's salts (bytes 16:24), or None if there is no WAL.
+
+    The wal-index copies these from the WAL it indexes, so a mismatch proves
+    the index belongs to a different WAL. A short or failed read returns None
+    (unknown), never a wildcard.
+    """
+    try:
+        with open(str(database) + "-wal", "rb") as handle:
+            header = handle.read(32)
+    except OSError:
+        return None
+    if len(header) < 32:
+        return None
+    salt = header[16:24]
+    return None if salt == b"\x00" * 8 else salt
 
 
 def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
@@ -407,7 +431,7 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
         # Without a valid nonzero main page size the wal-index cannot be shown
         # to belong to this database: refuse rather than wildcard it.
         return False
-    if not _shm_header_ok(Path(sidecar), head, size, page_size):
+    if not _shm_header_ok(Path(sidecar), head, size, page_size, _wal_salt(database)):
         return False
     # A wal-index beside no WAL at all is evidence against ownership: SQLite
     # keeps one only while a WAL exists (it deletes both together on the last
@@ -595,11 +619,13 @@ def _bounded_copy(source: Path, destination: Path, budget: int) -> int | None:
         if info.st_size > budget and _OVER_BUDGET_MEMO.get(key):
             return None
     except OSError:
-        key = None
+        # A failed stat is not a licence to copy unverified: without the
+        # expected size a premature EOF cannot be detected, so refuse.
+        return None
     if budget <= 0:
         return None
     copied = 0
-    expected = None if key is None else key[2]
+    expected = key[2]
     try:
         with open(source, "rb") as reader, open(destination, "wb") as writer:
             while copied < budget:
@@ -612,17 +638,16 @@ def _bounded_copy(source: Path, destination: Path, budget: int) -> int | None:
                     # A premature EOF (an injected or transient error that
                     # reads as empty) must not pass as a complete copy: the
                     # copied length has to match the size observed up front.
-                    if expected is not None and copied != expected:
+                    if copied != expected:
                         return None
                     return copied
                 writer.write(chunk)
                 copied += len(chunk)
             # The budget is exhausted: a source larger than it is incomplete.
             if reader.read(1):
-                if key is not None:
-                    _OVER_BUDGET_MEMO[key] = True
-                    if len(_OVER_BUDGET_MEMO) > 1024:
-                        _OVER_BUDGET_MEMO.clear()
+                _OVER_BUDGET_MEMO[key] = True
+                if len(_OVER_BUDGET_MEMO) > 1024:
+                    _OVER_BUDGET_MEMO.clear()
                 return None
             return copied
     except OSError:
@@ -1651,6 +1676,12 @@ class CodexRolloutCache:
             # normalizes to "file:x").
             normalized = os.path.normpath(expanded)
             if normalized.startswith("file:") or expanded.startswith("file:"):
+                return
+            # ":memory:" (or "./:memory:") is not a file: SQLite opens an
+            # in-memory database, so no on-disk file is ever classified as
+            # ours, yet a mode restore would still chmod a foreign disk file
+            # of that name. Only a real filesystem path is accepted.
+            if normalized == ":memory:":
                 return
             self.path = Path(expanded)
             if self.path.is_symlink():
@@ -2976,14 +3007,16 @@ class CodexRolloutCache:
             return []
 
         try:
-            # The payload is only transferred when it fits the entry limit:
-            # events_bytes is a stored integer column, so the CASE is decided
-            # without reading the payload, and an oversized (corrupt) row costs
-            # nothing in this process.
+            # The payload is only transferred when its declared size fits the
+            # entry limit AND matches the payload's real length: events_bytes
+            # is a stored integer, so both tests are decided by SQLite without
+            # reading the payload, and a corrupt row (an undersized
+            # declaration, a huge blob) costs nothing in this process.
             cached = connection.execute(
                 f"""
                 SELECT device, inode, size, mtime_ns, ctime_ns,
-                       CASE WHEN events_bytes <= ?
+                       CASE WHEN events_bytes = length(CAST(events_json AS BLOB))
+                                 AND events_bytes <= ?
                             THEN events_json ELSE NULL END,
                        parsed_at_ns, events_bytes
                 FROM {_TABLE} WHERE path = ?
@@ -2993,7 +3026,12 @@ class CodexRolloutCache:
         except sqlite3.Error:
             self._disable()
             return self._parse_safely(source_path, parser)
-        if cached is not None and cached[7] > MAX_EVENT_CACHE_BYTES:
+        if cached is not None and (type(cached[7]) is not int or cached[5] is None):
+            # Malformed metadata or a payload whose real size disagrees with
+            # its declaration: delete and reparse instead of trusting it.
+            self._delete(cache_key)
+            cached = None
+        elif cached is not None and cached[7] > MAX_EVENT_CACHE_BYTES:
             # Oversized: delete it and reparse rather than decode a bad row.
             self._delete(cache_key)
             cached = None
