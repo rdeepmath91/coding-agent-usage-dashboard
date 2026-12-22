@@ -1716,7 +1716,9 @@ class DashboardApiTests(unittest.TestCase):
 
             self.codex_rollout_path.unlink()
             self.assertEqual(dashboard_sources.codex_records(days=30), [])
-            self.assertEqual(parse.call_count, 2)
+            # A missing file still goes through the parser once (which finds
+            # nothing): a signature error must never be mistaken for absence.
+            self.assertEqual(parse.call_count, 3)
 
         conn = sqlite3.connect(dashboard_config.CODEX_ROLLOUT_CACHE_PATH)
         try:

@@ -2690,7 +2690,10 @@ class CodexRolloutCache:
                 if connection.in_transaction:
                     connection.rollback()
                 connection.execute("PRAGMA journal_mode = DELETE")
-            except sqlite3.Error:
+            except (sqlite3.Error, MemoryError):
+                # Best effort: an allocation failure during the rollback or
+                # the mode change must not escape the unwind and fail the
+                # source (the restore below is attempted regardless).
                 pass
         if connection is not None:
             self._restore_version_if_migrated(connection)
@@ -2855,14 +2858,26 @@ class CodexRolloutCache:
             return None
         return int(row[0]), int(row[1] or 0)
 
-    def _delete(self, path: str) -> None:
+    def _delete(self, path: str, *, only_if_changed_since: tuple | None = None) -> None:
         connection = self._connection
         if connection is None:
             return
         try:
-            row = connection.execute(
-                f"SELECT events_bytes FROM {_TABLE} WHERE path = ?", (path,)
-            ).fetchone()
+            if only_if_changed_since is None:
+                row = connection.execute(
+                    f"SELECT events_bytes FROM {_TABLE} WHERE path = ?", (path,)
+                ).fetchone()
+            else:
+                # Conditional delete: another instance may have committed a
+                # newer parse of this path while ours was running, and that
+                # newer entry must survive an older parse's cleanup. Only the
+                # row still describing the state we read is ours to drop.
+                row = connection.execute(
+                    f"""SELECT events_bytes FROM {_TABLE}
+                        WHERE path = ?
+                          AND (device, inode, size, mtime_ns, ctime_ns) = (?, ?, ?, ?, ?)""",
+                    (path, *only_if_changed_since),
+                ).fetchone()
             if row is None:
                 return
             byte_count = _row_bytes(row[0])
@@ -3097,8 +3112,12 @@ class CodexRolloutCache:
         try:
             signature = _file_signature(source_path)
         except (OSError, ValueError):
+            # A signature error is not file absence: the file may be perfectly
+            # readable (a transient EIO on one stat, a name the cache cannot
+            # encode). Dropping the entry and returning nothing would silently
+            # undercount usage, so drop the entry and parse directly.
             self._delete(cache_key)
-            return []
+            return self._parse_safely(source_path, parser)
 
         try:
             # The payload is only transferred when its declared size fits the
@@ -3165,6 +3184,11 @@ class CodexRolloutCache:
                             return events
                         self._delete(cache_key)
 
+        # The cached payload (if any) is no longer needed: drop the reference
+        # before parsing, or a memory-pressured reparse would fail holding it.
+        payload = None
+        cached = None
+
         # A parse can be long (minutes for giant rollouts) and the worker can be
         # killed mid-parse, so make completed work durable before starting it.
         # Prune first: it recounts every row (including a concurrent instance's),
@@ -3187,7 +3211,10 @@ class CodexRolloutCache:
             self._delete(cache_key)
             return events
         if current_signature != signature:
-            self._delete(cache_key)
+            # The file changed while we parsed it. Drop our own now-stale
+            # entry only if it is still the one we read: a newer parse may
+            # have committed a better entry meanwhile.
+            self._delete(cache_key, only_if_changed_since=signature)
             return events
 
         try:
