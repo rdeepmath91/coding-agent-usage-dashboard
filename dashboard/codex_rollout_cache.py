@@ -145,13 +145,17 @@ def _wal_checksum(data: bytes, magic: int) -> tuple[int, int]:
 _ZERO_SCAN_LIMIT_BYTES = 4 * 1024 * 1024
 
 
-def _current_modes(database: Path) -> tuple[tuple[str, int, tuple[int, int]], ...]:
+def _current_modes(database: Path) -> tuple[tuple[str, int, tuple[int, int]], ...] | None:
     """The current mode and identity of a cache and its sidecars.
 
     The identity (device, inode) is kept so a later restore only touches a
     file that is still the one whose mode was recorded: after another cache
     instance has committed and chmodded it, the stale mode must not be put
     back over its work.
+
+    None when a file exists but cannot be inspected: an incomplete snapshot
+    must not be mistaken for absence, or a later cleanup would delete a
+    sidecar it never recorded.
     """
     modes = []
     for suffix in ("", "-wal", "-shm", "-journal"):
@@ -160,7 +164,7 @@ def _current_modes(database: Path) -> tuple[tuple[str, int, tuple[int, int]], ..
         except FileNotFoundError:
             continue
         except OSError:
-            continue
+            return None
         if stat_module.S_ISREG(info.st_mode):
             modes.append((suffix, stat_module.S_IMODE(info.st_mode), (info.st_dev, info.st_ino)))
     return tuple(modes)
@@ -393,15 +397,24 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
     return True
 
 
-def _main_header(database: Path) -> bytes:
-    """The first bytes of the main database, or empty when unreadable.
+_NOATIME = getattr(os, "O_NOATIME", 0)
 
-    Opens with O_NOATIME so reading a header never changes the file's ctime
-    (which would invalidate a signature comparison of it), and O_NOFOLLOW so a
-    symlink is refused rather than followed. O_NOATIME can fail with EPERM
-    when the file belongs to another user, so it falls back to a plain read.
+
+def _header_open_flags() -> tuple[int, ...]:
+    """Open flags for reading a header without disturbing the file.
+
+    O_NOFOLLOW refuses a symlink instead of following it. O_NOATIME (Linux
+    only) keeps the read from updating the file's ctime, which would
+    invalidate a signature comparison; the second entry is the fallback for
+    files it cannot open (EPERM when they belong to another user) and for
+    platforms that do not define it at all.
     """
-    for flags in (os.O_RDONLY | os.O_NOFOLLOW | os.O_NOATIME, os.O_RDONLY | os.O_NOFOLLOW):
+    return (os.O_RDONLY | os.O_NOFOLLOW | _NOATIME, os.O_RDONLY | os.O_NOFOLLOW)
+
+
+def _main_header(database: Path) -> bytes:
+    """The first bytes of the main database, or empty when unreadable."""
+    for flags in _header_open_flags():
         try:
             descriptor = os.open(database, flags)
         except OSError:
@@ -421,13 +434,12 @@ def _main_header_without_locks(database: Path) -> bytes:
     Closing *any* descriptor for a file releases every POSIX fcntl lock this
     process holds on it, including the ones a sqlite3 connection holds, so a
     normal open/close can silently drop another connection's locks. Reading
-    through os.preadv keeps the descriptor open (it is deliberately leaked
-    once per path) and therefore releases nothing.
+    through os.pread keeps the descriptor open and therefore releases nothing.
     """
     key = str(database)
     descriptor = _HEADER_DESCRIPTORS.get(key)
     if descriptor is None:
-        for flags in (os.O_RDONLY | os.O_NOFOLLOW | os.O_NOATIME, os.O_RDONLY | os.O_NOFOLLOW):
+        for flags in _header_open_flags():
             try:
                 descriptor = os.open(database, flags)
                 break
@@ -746,7 +758,11 @@ def _classify_copy(source: str, scratch: str) -> int:
         # Also when only part of the header was cleared: PERSIST mode zeroes it
         # field by field, and an interrupted transaction can leave a mix.
         partial_zero = len(journal_head) >= 12 and journal_head[:12] == b"\x00" * 12
-        if (empty_journal or zero_header or partial_zero) and _readonly_is_owned(source):
+        if (
+            (empty_journal or zero_header or partial_zero)
+            and _readonly_is_owned(source)
+            and not _wal_names_future_or_foreign(source)
+        ):
             return immutable
     if immutable == 1 and not pending_journal:
         return immutable
@@ -774,6 +790,27 @@ def _classify_copy(source: str, scratch: str) -> int:
         # recoverable state rather than a foreign database.
         return _CHILD_RECOVERY_EXIT
     return live
+
+
+def _wal_names_future_or_foreign(database: str) -> bool:
+    """Whether the WAL beside database commits a future version or foreign schema.
+
+    A pending WAL can hold a version or schema that the main file does not
+    show yet, and a read-write open would checkpoint it into the main file.
+    This reads it through a private copy, so the answer costs nothing to the
+    original. Reject-only: it returns True only when the WAL view is clearly
+    not ours, and an unreadable WAL is left to the later checks.
+    """
+    scratch = None
+    try:
+        scratch = tempfile.mkdtemp(prefix="codex-wal-")
+        live, _ = _readonly_classify_copy_in(database, scratch)
+        return live != 1
+    except OSError:
+        return False
+    finally:
+        if scratch is not None:
+            shutil.rmtree(scratch, ignore_errors=True)
 
 
 def _preflight_child_main(source: str) -> int:
@@ -864,26 +901,24 @@ def _recover_copy_in(source: str, scratch: str, signature: tuple) -> bool | None
     if _signature(Path(source)) != signature:
         return None
     # A journal cannot change the page size of the database it belongs to
-    # (only a complete, committed VACUUM can, and that leaves no hot journal):
-    # a recovered copy with a different page size came from another database.
-    # Both are checked on the copies, before any connection: opening the copy
-    # would roll the journal back and delete it, so afterwards there is
-    # nothing left to judge the journal by.
-    copy_page_size = _page_size_of(_main_header(copy))
+    # (only a complete, committed VACUUM can, and that leaves no hot
+    # journal), and it declares that page size itself: a journal whose
+    # declared size differs from the source's came from another database,
+    # whatever the recovered copy looks like. Judge the copies before any
+    # connection: opening the copy rolls the journal back and deletes it.
     source_page_size = _page_size_of(_main_header(Path(source)))
-    if copy_page_size and source_page_size and copy_page_size != source_page_size:
-        return None
-    # Same for the database size a finalized journal declares: it is the
-    # extent of the database that journal belongs to, so a copy whose declared
-    # extent differs from the source's is a foreign recovery however
-    # consistent it looks. (An unfinalized journal declares 0xffffffff,
-    # SQLite's "records to end of file" sentinel, which says nothing.)
     journal = Path(str(copy) + "-journal")
     try:
         journal_head = journal.read_bytes()[:28] if journal.exists() else b""
     except OSError:
         return None
-    if len(journal_head) >= 20 and journal_head[:8] == _ROLLBACK_JOURNAL_MAGIC:
+    if len(journal_head) >= 28 and journal_head[:8] == _ROLLBACK_JOURNAL_MAGIC:
+        if int.from_bytes(journal_head[24:28], "big") != source_page_size:
+            return None
+        # The extent a finalized journal declares is the extent of the
+        # database it belongs to. (An unfinalized journal declares
+        # 0xffffffff, SQLite's "records to end of file" sentinel, which says
+        # nothing about the extent.)
         declared_pages = int.from_bytes(journal_head[16:20], "big")
         source_pages = Path(source).stat().st_size // (source_page_size or 1)
         if declared_pages not in (0, 0xFFFFFFFF) and declared_pages != source_pages:
@@ -1196,9 +1231,11 @@ def _classify_schema(connection: sqlite3.Connection) -> str | None:
     else and must not be modified.
     """
     try:
+        version = int(connection.execute("PRAGMA user_version").fetchone()[0])
         # A schema version newer than this code understands belongs to a newer
         # application, whatever its tables look like: never classify it as ours.
-        if int(connection.execute("PRAGMA user_version").fetchone()[0]) > CACHE_SCHEMA_VERSION:
+        # A negative version is not one this cache ever writes.
+        if version > CACHE_SCHEMA_VERSION or version < 0:
             return None
         # A database tagged with an application id is not ours whatever its tables.
         application_id = int(connection.execute("PRAGMA application_id").fetchone()[0])
@@ -1212,6 +1249,15 @@ def _classify_schema(connection: sqlite3.Connection) -> str | None:
         tables = {name for kind, name in rows if kind == "table"}
         indexes = {name for kind, name in rows if kind == "index"}
         if tables - {_TABLE} or indexes - set(_EXPECTED_INDEXES):
+            return None
+        # Internal-only tables (sqlite_stat1 after ANALYZE, sqlite_sequence for
+        # AUTOINCREMENT) mean a real application created content here: an
+        # empty cache has none, so adopting it as "empty" would rewrite
+        # someone else's database.
+        internal = connection.execute(
+            "SELECT name FROM sqlite_master WHERE name GLOB 'sqlite_*' AND type = 'table'"
+        ).fetchall()
+        if internal:
             return None
         if not tables:
             return "empty" if not rows else None
@@ -1280,6 +1326,10 @@ def _reserve(reserved: Iterable[str]) -> tuple[set[str], set[tuple[int, int]], b
     for item in reserved:
         if not item:
             continue
+        if isinstance(item, bytes):
+            # A BLOB column can hold a path as bytes; the cache compares
+            # string paths, so decode exactly as the parser does.
+            item = os.fsdecode(item)
         try:
             real_paths.add(os.path.realpath(item))
         except ValueError:
@@ -1571,6 +1621,12 @@ class CodexRolloutCache:
                     # a later refusal must restore what was there before that.
                     if self._modes_before is None:
                         self._modes_before = _current_modes(self.path)
+                        if self._modes_before is None:
+                            # An incomplete snapshot cannot be unwound safely
+                            # (a later cleanup would delete a sidecar it never
+                            # recorded), so refuse before the guard opens.
+                            self.path = None
+                            return
                     guard = sqlite3.connect(f"file:{quote(str(self.path))}?mode=ro", uri=True, timeout=0.1)
                     guard.execute("SELECT COUNT(*) FROM sqlite_schema").fetchone()
                     # The live view includes WAL content: a future version or a
@@ -1723,7 +1779,6 @@ class CodexRolloutCache:
                     self._unwind(mode_before, self._modes_before)
                     self._disable()
                     return
-            self._release_guard()
             try:
                 # Counts are read only now, after the journal-mode setup, and
                 # the data version is read first: a commit in between then only
@@ -1754,6 +1809,10 @@ class CodexRolloutCache:
                 self._unwind(mode_before, self._modes_before)
                 self._disable()
                 return
+            # Everything fallible is done: only now may the guard reader be
+            # closed. Released earlier, a later refusal's close would checkpoint
+            # and delete a pre-existing WAL (and change the main file).
+            self._release_guard()
         except (OSError, sqlite3.Error, ValueError):
             self._unwind(mode_before, self._modes_before)
             self._disable()
