@@ -368,7 +368,23 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
     # behind, and a stale one must not make the cache permanently unreachable:
     # a reader recreates it. Its header must be structurally possible AND agree
     # with this database's page size: an unrelated -shm names its own.
-    return _shm_header_ok(Path(sidecar), head, size, _page_size_of(_main_header(database)))
+    page_size = _page_size_of(_main_header(database))
+    if not _shm_header_ok(Path(sidecar), head, size, page_size):
+        return False
+    # A wal-index beside no WAL is evidence against ownership: SQLite only
+    # keeps one while a WAL exists (it deletes both together on the last
+    # close), so a non-empty -shm with no -wal was left by something else, and
+    # accepting it would let SQLite delete it. Reject-only: a matching page
+    # size proves nothing, and an empty -shm holder is still accepted above.
+    try:
+        wal_size = os.lstat(str(database) + "-wal").st_size
+    except FileNotFoundError:
+        wal_size = 0
+    except OSError:
+        return False
+    if wal_size == 0 and size:
+        return False
+    return True
 
 
 def _main_header(database: Path) -> bytes:
@@ -1346,6 +1362,16 @@ class CodexRolloutCache:
                 # rather than race its permission changes.
                 self.path = None
                 return
+            # Anything that appeared while waiting for the lock invalidates the
+            # preflight: it classified the state before the wait, and a cache
+            # created (or replaced) in between must be classified afresh, not
+            # adopted with its sidecars unchecked. A path that is still absent
+            # is unaffected, so a fresh creation proceeds.
+            exists = self.path.exists()
+            if exists and not signature_at_preflight:
+                # It appeared while we waited: no preflight verdict covers it.
+                self.path = None
+                return
             # A commit between preflight and the live open could still turn an
             # accepted database into a future-version one, and a live open would
             # checkpoint it before any pragma could see it. The stat signature
@@ -2000,6 +2026,11 @@ class CodexRolloutCache:
         connection = self._connection
         if connection is not None and mode_before is not None and mode_before != "wal":
             try:
+                # A failed prune can leave a transaction open; the journal mode
+                # cannot change inside one, so roll back first (it is this
+                # attempt's own uncommitted work, never another instance's).
+                if connection.in_transaction:
+                    connection.rollback()
                 connection.execute("PRAGMA journal_mode = DELETE")
             except sqlite3.Error:
                 pass
@@ -2372,8 +2403,10 @@ class CodexRolloutCache:
         # killed mid-parse, so make completed work durable before starting it.
         # Prune first: it recounts every row (including a concurrent instance's),
         # evicts back under the caps, and commits the pending writes with them.
-        self._prune_if_needed(force=True)
-        self._commit_pending()
+        # On failure the batch must not be committed anyway: that would make
+        # the over-cap writes durable. The parse still happens, just uncached.
+        if self._prune_if_needed(force=True):
+            self._commit_pending()
         try:
             events = parser(source_path)
         except OSError:
@@ -2407,11 +2440,14 @@ class CodexRolloutCache:
         if connection is None:
             return
         try:
-            self._prune_if_needed(force=bool(self._pending_writes))
+            # Commit only when the prune succeeded (or there was nothing to
+            # prune): committing after a failed prune would persist the
+            # over-cap writes it could not evict.
+            if self._prune_if_needed(force=bool(self._pending_writes)):
+                self._commit_pending()
         except sqlite3.Error:
             pass
         finally:
-            self._commit_pending()
             self._disable()
 
 
