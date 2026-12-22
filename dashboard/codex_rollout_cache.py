@@ -286,17 +286,19 @@ def _wal_salt(database: Path) -> bytes | None:
     treat as a wildcard.
     """
     try:
+        size = os.stat(str(database) + "-wal").st_size
         with open(str(database) + "-wal", "rb") as handle:
             header = handle.read(32)
     except FileNotFoundError:
         return None
     except OSError:
         return b""
-    if not header:
-        # A genuinely empty WAL (size zero) has no salt yet: SQLite initializes
-        # it on the next open, and its SHM is still this database's own.
+    if size == 0 and not header:
+        # A genuinely empty WAL has no salt yet: SQLite initializes it on the
+        # next open, and its SHM is still this database's own.
         return None
-    if len(header) < 32:
+    if len(header) < min(size, 32):
+        # A short read of a nonempty WAL is a read failure, not an absent salt.
         return b""
     salt = header[16:24]
     return None if salt == b"\x00" * 8 else salt
@@ -336,9 +338,9 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
         # Unreadable is not the same as not ours: say so instead of letting a
         # transient failure look like a verdict.
         raise
-    if not head and size:
-        # A nonempty file that reads as empty cannot be judged: a short or failed
-        # read must not become ownership evidence.
+    if len(head) < min(size, 128):
+        # A short read of a nonempty file cannot be judged: a premature EOF
+        # must not become ownership evidence (it would look like a zero tail).
         raise OSError(5, "short read")
     if _page_size_of(head):
         # A complete database where a sidecar should be: not ours.
@@ -1034,6 +1036,27 @@ def _headerless_main(source: str) -> bool | None:
     return head != b"SQLite format 3\x00"
 
 
+def _looks_like_sidecar(source: str) -> bool:
+    """Whether source is really another database's sidecar, not a database.
+
+    A zero-byte ``X-journal``/``X-wal`` beside an existing ``X`` is that
+    database's own file (a TRUNCATE journal, a reader's WAL): SQLite would
+    initialize it and rewrite it as this cache. Only called in a child process.
+    """
+    for suffix in ("-wal", "-shm", "-journal"):
+        if not source.endswith(suffix):
+            continue
+        base = source[: -len(suffix)]
+        try:
+            if os.stat(base).st_size == 0:
+                return False
+            if os.stat(source).st_size == 0:
+                return True
+        except OSError:
+            return False
+    return False
+
+
 def _preflight_child_main(source: str) -> int:
     try:
         scratch = tempfile.mkdtemp(prefix=_PREFLIGHT_PREFIX)
@@ -1050,6 +1073,11 @@ def _preflight_child_main(source: str) -> int:
         if headerless is None:
             return _CHILD_INDETERMINATE_EXIT
         if headerless:
+            return 1
+        if _looks_like_sidecar(source):
+            # The candidate is itself a SQLite sidecar (another database's
+            # zero-byte -journal or a live -wal): initializing it would rewrite
+            # that database's file as this cache. Refused, not adopted.
             return 1
         result = _classify_copy(source, scratch)
     except (OSError, sqlite3.Error, ValueError):
@@ -1720,7 +1748,14 @@ class CodexRolloutCache:
             # A nonempty file without an SQLite header is refused by the
             # preflight child (never here: opening a file in this process
             # would release this process's SQLite locks, even on a refusal).
-            reservation = _reserve(reserved_paths)
+            try:
+                reservation = _reserve(reserved_paths)
+            except MemoryError:
+                # Reserving is part of the optional cache: an allocation
+                # failure skips caching for this open instead of failing the
+                # source.
+                self.path = None
+                return
             for candidate in (
                 self.path,
                 *(Path(str(self.path) + suffix) for suffix in ("-wal", "-shm", "-journal")),
@@ -2149,7 +2184,10 @@ class CodexRolloutCache:
                 # helpers swallow errors, which would hide exactly that).
                 self._data_version_seen = int(connection.execute("PRAGMA data_version").fetchone()[0])
                 counts = self._counts_strict()
-            except sqlite3.Error:
+            except (sqlite3.Error, MemoryError):
+                # A cache-only failure (a query error, or an allocation the
+                # cache needed) unwinds like a refusal: modes restored, cache
+                # disabled, source unaffected.
                 self._unwind(mode_before, self._modes_before)
                 self._disable()
                 return
@@ -2569,12 +2607,27 @@ class CodexRolloutCache:
         try:
             if connection.in_transaction:
                 connection.rollback()
+            # BEGIN IMMEDIATE then read-then-write in the same transaction: a
+            # concurrent migration committing between a bare SELECT and the
+            # UPDATE would otherwise have its version overwritten. The write
+            # lock also means only a state this connection can see is changed.
+            connection.execute("BEGIN IMMEDIATE")
             if int(connection.execute("PRAGMA user_version").fetchone()[0]) != CACHE_SCHEMA_VERSION:
+                connection.rollback()
+                return
+            if _classify_schema(connection) != "current":
+                # Someone else changed the schema (application_id, tables)
+                # since the migration: this is no longer the half-migrated
+                # state this opener left, so its version is not ours to reset.
+                connection.rollback()
                 return
             connection.execute(f"PRAGMA user_version = {version}")
             connection.commit()
         except sqlite3.Error:
-            pass
+            try:
+                connection.rollback()
+            except sqlite3.Error:
+                pass
 
     def __enter__(self) -> CodexRolloutCache:
         return self
@@ -2753,13 +2806,18 @@ class CodexRolloutCache:
         if descriptor is None:
             return
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        try:
-            os.close(descriptor)
-        except OSError:
-            pass
+            # Closing the descriptor releases the flock anyway, so the explicit
+            # unlock is best-effort: an interruption there must not leak it.
+            try:
+                if fcntl is not None:
+                    fcntl.flock(descriptor, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        finally:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
 
     def _disable(self) -> None:
         connection = self._connection

@@ -620,12 +620,23 @@ def codex_records(
         config.HERMES_STATE_PATH,
         config.CURSOR_STATE_PATH,
     ):
+        # The dashboard reads these sources as file: URIs
+        # (sqlite3.connect(f"file:{path}?mode=ro", uri=True)): SQLite first
+        # percent-decodes the path (so "Open%20Code.db" opens "Open Code.db"),
+        # then resolves it as a filesystem path. Decoding before resolution is
+        # what mirrors that order; decoding afterwards would reserve the wrong
+        # name whenever an escape or a symlink is involved.
+        try:
+            decoded_configured = urllib.parse.unquote(configured, errors="strict")
+        except (UnicodeDecodeError, ValueError):
+            all_sources_resolved = False
+            continue
         try:
             # strict=True: an unresolvable component (an EIO, a symlink loop)
             # must be an error, not a silently echoed path (non-strict
             # realpath returns the input unchanged on an EIO, leaving the
             # real sidecars unreserved).
-            spellings = [os.path.realpath(configured, strict=True)]
+            spellings = [os.path.realpath(decoded_configured, strict=True)]
         except FileNotFoundError:
             # A missing source cannot be fully resolved, but its existing
             # prefix can: 'link/../source.db' is NOT 'source.db' when link is
@@ -633,7 +644,7 @@ def codex_records(
             # the resolved-prefix spelling and the lexical one, so neither
             # interpretation can alias a source sidecar.
             try:
-                spellings = _missing_source_spellings(configured)
+                spellings = _missing_source_spellings(decoded_configured)
             except (OSError, ValueError, RecursionError):
                 # abspath or the prefix walk failed (a removed working
                 # directory): an unidentifiable source disables caching.
@@ -647,19 +658,6 @@ def codex_records(
         for spelling in dict.fromkeys(spellings):
             source_paths.append(spelling)
             source_paths.extend(f"{spelling}{suffix}" for suffix in ("-wal", "-shm", "-journal"))
-            # The dashboard reads these sources as file: URIs
-            # (sqlite3.connect(f"file:{path}?mode=ro", uri=True)), where
-            # percent-escapes are decoded: "Open%20Code.db" names
-            # "Open Code.db". Reserve the decoded spelling too, so a cache
-            # override cannot target the file SQLite actually opens.
-            try:
-                decoded = urllib.parse.unquote(spelling, errors="strict")
-            except (UnicodeDecodeError, ValueError):
-                all_sources_resolved = False
-                continue
-            if decoded != spelling:
-                source_paths.append(decoded)
-                source_paths.extend(f"{decoded}{suffix}" for suffix in ("-wal", "-shm", "-journal"))
     reserved = (
         all_rollout_paths
         + [row["rollout_path"] for row in rows if row["rollout_path"]]
