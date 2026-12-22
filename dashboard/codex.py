@@ -557,23 +557,35 @@ def codex_records(
         conn.close()
 
     records: list[dict] = []
-    # The state database and its SQLite sidecars are sources too: a cache sidecar
-    # aliasing them would corrupt the database the dashboard reads. SQLite
-    # resolves the main filename before appending sidecar suffixes, so reserve the
-    # real filename, not the symlink the user configured. A path that cannot be
-    # resolved (an I/O error, a removed working directory) only disables
-    # caching: the fetched rows are still parsed below.
-    try:
-        state_path = os.path.realpath(config.CODEX_STATE_PATH)
-    except (OSError, ValueError):
-        state_path = None
+    # The state databases and their SQLite sidecars are sources too: a cache
+    # sidecar aliasing them would corrupt a database the dashboard reads.
+    # SQLite resolves the main filename before appending sidecar suffixes, so
+    # reserve the real filename, not the symlink the user configured. A path
+    # that cannot be resolved (an I/O error, a removed working directory) is
+    # skipped: the fetched rows are still parsed below. Every configured source
+    # database is reserved, not only Codex's: the cache override is
+    # user-controlled, and a cache that aliased another source's live sidecar
+    # would overwrite it. Each is resolved the same way SQLite resolves it
+    # before appending a sidecar suffix.
+    source_paths = []
+    for configured in (
+        config.CODEX_STATE_PATH,
+        config.DB_PATH,
+        config.HERMES_STATE_PATH,
+        config.CURSOR_STATE_PATH,
+    ):
+        try:
+            resolved = os.path.realpath(configured)
+        except (OSError, ValueError):
+            continue
+        source_paths.append(resolved)
+        source_paths.extend(f"{resolved}{suffix}" for suffix in ("-wal", "-shm", "-journal"))
     reserved = (
         all_rollout_paths
         + [row["rollout_path"] for row in rows if row["rollout_path"]]
-        + ([state_path] if state_path else [])
-        + ([f"{state_path}{suffix}" for suffix in ("-wal", "-shm", "-journal")] if state_path else [])
+        + source_paths
     )
-    cache_path = config.CODEX_ROLLOUT_CACHE_PATH if reserve_all and state_path else None
+    cache_path = config.CODEX_ROLLOUT_CACHE_PATH if reserve_all else None
     with CodexRolloutCache(cache_path, reserved_paths=reserved) as rollout_cache:
         for row in rows:
             events = _iter_codex_usage_events(row["rollout_path"], cache=rollout_cache)

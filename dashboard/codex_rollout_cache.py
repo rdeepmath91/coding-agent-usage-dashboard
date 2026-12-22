@@ -400,6 +400,10 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
     # a reader recreates it. Its header must be structurally possible AND agree
     # with this database's page size: an unrelated -shm names its own.
     page_size = _page_size_of(_main_header(database))
+    if not page_size:
+        # Without a valid nonzero main page size the wal-index cannot be shown
+        # to belong to this database: refuse rather than wildcard it.
+        return False
     if not _shm_header_ok(Path(sidecar), head, size, page_size):
         return False
     # A wal-index beside no WAL at all is evidence against ownership: SQLite
@@ -935,6 +939,24 @@ def _wal_names_future_or_foreign(database: str) -> bool:
             shutil.rmtree(scratch, ignore_errors=True)
 
 
+def _headerless_main(source: str) -> bool:
+    """Whether a nonempty main file lacks an SQLite header.
+
+    Only a real header can be an empty database that is ours: SQLite reports
+    a headerless file (even one byte) as empty and would then overwrite it.
+    An unreadable file is not judged here (that is an I/O error, refused
+    elsewhere), so only positive evidence of a headerless file returns True.
+    """
+    try:
+        info = os.lstat(source)
+        if not stat_module.S_ISREG(info.st_mode) or info.st_size == 0:
+            return False
+        with open(source, "rb") as handle:
+            return handle.read(16) != b"SQLite format 3\x00"
+    except OSError:
+        return False
+
+
 def _preflight_child_main(source: str) -> int:
     try:
         scratch = tempfile.mkdtemp(prefix=_PREFLIGHT_PREFIX)
@@ -944,6 +966,11 @@ def _preflight_child_main(source: str) -> int:
         return _CHILD_INDETERMINATE_EXIT
     try:
         Path(scratch, _scratch_marker()).touch()
+        # Every file open happens in this child, never in the parent that may
+        # hold SQLite locks (closing any descriptor releases this process's
+        # POSIX locks on that file), so the header check lives here too.
+        if _headerless_main(source):
+            return 1
         result = _classify_copy(source, scratch)
     except (OSError, sqlite3.Error, ValueError):
         # Indeterminate, not foreign: the parent must not remember this.
@@ -1478,6 +1505,11 @@ def _reserve(reserved: Iterable[str]) -> tuple[set[str], set[tuple[int, int]], b
             item = os.fsdecode(item)
         try:
             real_paths.add(os.path.realpath(item))
+        except RecursionError:
+            # A symlink chain too deep to resolve: its aliases are unknown, so
+            # caching must be refused rather than the whole source disabled.
+            uncertain = True
+            continue
         except ValueError:
             # Embedded NUL: not a filesystem path, so it cannot be aliased.
             continue
@@ -1590,19 +1622,9 @@ class CodexRolloutCache:
             if info is not None and not stat_module.S_ISREG(info.st_mode):
                 self.path = None
                 return
-            if info is not None and info.st_size > 0:
-                # A nonempty file without an SQLite header (even one byte) is
-                # not a database: SQLite would report it as empty and then
-                # overwrite it. Only a real header can be empty-and-ours.
-                try:
-                    with open(self.path, "rb") as handle:
-                        head = handle.read(16)
-                except OSError:
-                    self.path = None
-                    return
-                if head != b"SQLite format 3\x00":
-                    self.path = None
-                    return
+            # A nonempty file without an SQLite header is refused by the
+            # preflight child (never here: opening a file in this process
+            # would release this process's SQLite locks, even on a refusal).
             reservation = _reserve(reserved_paths)
             for candidate in (
                 self.path,
@@ -1827,6 +1849,10 @@ class CodexRolloutCache:
                             self.path = None
                             return
                     guard = sqlite3.connect(f"file:{quote(str(self.path))}?mode=ro", uri=True, timeout=0.1)
+                    # Registered immediately, before anything fallible runs:
+                    # an OSError during classification must not leave the
+                    # guard (and its mapping) open until garbage collection.
+                    self._open_guard = guard
                     guard.execute("SELECT COUNT(*) FROM sqlite_schema").fetchone()
                     # Read from the guard itself, never by opening the file: any
                     # open/close in this process would release the POSIX locks
@@ -1894,6 +1920,7 @@ class CodexRolloutCache:
                 raise
             self._connection = connection
             self._open_guard = guard
+            guard = None  # Owned by self._open_guard now.
             connection.execute("PRAGMA busy_timeout=100")
             # Classify the live handle before chmod or any write: preflight saw a
             # copy, and another process may have changed the file since. The live
@@ -2475,6 +2502,7 @@ class CodexRolloutCache:
             return None
         if len(data) != info.st_size or data != b"\x00" * len(data):
             return None
+        # An empty journal is recorded as empty so a refusal can recreate it.
         return data, stat_module.S_IMODE(info.st_mode)
 
     def _journal_needs_preserving(self) -> bool:
@@ -2491,7 +2519,9 @@ class CodexRolloutCache:
             # Unreadable is not absent: do not touch a file we cannot see.
             return True
         if info.st_size == 0:
-            return False
+            # An empty journal is still a file SQLite deletes: only a
+            # successful snapshot (of zero bytes) proves it can be restored.
+            return self._journal_before is None
         try:
             with open(path, "rb") as handle:
                 head = handle.read(1)
@@ -2569,8 +2599,7 @@ class CodexRolloutCache:
                 # another SQLite reader may have it mapped, and its next access
                 # past the new end dies with SIGBUS (measured). A pre-existing
                 # file is left at the size SQLite itself gave it; its mode is
-                # still restored below. A file that did not exist before is
-                # unlinked further down (unlink is safe under a live mapping).
+                # still restored below.
                 without_size = True
             else:
                 without_size = False
@@ -2586,51 +2615,14 @@ class CodexRolloutCache:
                     # A platform without no-follow chmod support: best effort,
                     # never a mode the file did not have.
                     pass
-        # A guard probe can also create sidecars that did not exist before.
-        # Removing them is risky: another process may be using them right now
-        # (the directory flock does not exclude independent SQLite connections),
-        # and unlinking a live WAL/-shm pair splits SQLite's locking domain so
-        # two connections can both commit and one commit is lost. So a
-        # guard-created sidecar is only removed when its partner is gone too
-        # (the pair is then provably unused): a -wal only when empty and with no
-        # -shm, and a -shm only when there is no nonempty -wal.
-        recorded = {suffix for suffix, _, _ in modes_before}
-        page_size = self._page_size_before
-        for suffix in ("-shm", "-wal"):
-            if suffix in recorded:
-                continue
-            path = str(self.path) + suffix
-            try:
-                info = os.lstat(path)
-            except OSError:
-                continue
-            if not stat_module.S_ISREG(info.st_mode) or info.st_nlink > 1:
-                continue
-            if suffix == "-wal":
-                if info.st_size:
-                    continue
-                if _sidecar_exists(str(self.path) + "-shm"):
-                    continue
-            else:
-                wal_info = None
-                try:
-                    wal_info = os.lstat(str(self.path) + "-wal")
-                except OSError:
-                    pass
-                if wal_info is not None and wal_info.st_size:
-                    # A nonempty WAL needs its wal-index: leave the pair.
-                    continue
-                try:
-                    with open(path, "rb") as handle:
-                        head = handle.read(128)
-                except OSError:
-                    continue
-                if not _shm_header_ok(Path(path), head, info.st_size, page_size):
-                    continue
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+        # A guard probe can also create sidecars that did not exist before, but
+        # they are NOT removed here: another process may be using them right
+        # now (the directory flock does not exclude independent SQLite
+        # connections), and unlinking a live WAL/-shm pair splits SQLite's
+        # locking domain so two connections both commit and one commit is lost
+        # (reproduced by a reviewer). SQLite itself removes its sidecars on the
+        # last clean close, so leftovers are left to SQLite.
+        return
 
     def _creation_is_safe(self) -> bool:
         """Whether creating the cache beside no main file is safe.
