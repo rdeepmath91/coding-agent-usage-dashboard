@@ -2213,7 +2213,10 @@ class CodexRolloutCache:
             # and delete a pre-existing WAL (and change the main file).
             self._release_guard()
             self._version_before_migration = None
-        except (OSError, sqlite3.Error, ValueError, NotImplementedError):
+        except (OSError, sqlite3.Error, ValueError, NotImplementedError, MemoryError):
+            # MemoryError included: a cache-only allocation failure must still
+            # restore modes and disable the cache, never escape and fail the
+            # source.
             self._unwind(mode_before, self._modes_before)
             self._disable()
         finally:
