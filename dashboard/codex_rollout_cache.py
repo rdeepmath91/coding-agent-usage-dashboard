@@ -1056,6 +1056,17 @@ def _looks_like_sidecar(source: str) -> bool:
             # database's sidecar, so say so rather than allowing adoption.
             return True
         if base_size == 0:
+            # A zero-length owner is not proof of anything: SQLite can leave a
+            # zero-byte database beside a genuine journal (a rolled-back first
+            # transaction under TRUNCATE). Only a nonempty owner makes a
+            # zero-length sidecar unambiguously its own.
+            try:
+                if os.stat(source).st_size == 0:
+                    return True
+            except FileNotFoundError:
+                return False
+            except OSError:
+                return True
             return False
         try:
             if os.stat(source).st_size == 0:
@@ -3250,7 +3261,9 @@ class CodexRolloutCache:
         try:
             current_signature = _file_signature(source_path)
         except (OSError, ValueError):
-            self._delete(cache_key)
+            # A stat failure here is not proof the entry is stale: only drop
+            # it if it is still the one we read.
+            self._delete(cache_key, only_if_changed_since=signature)
             return events
         if current_signature != signature:
             # The file changed while we parsed it. Drop our own now-stale

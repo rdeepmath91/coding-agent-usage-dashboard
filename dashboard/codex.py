@@ -633,6 +633,15 @@ def codex_records(
             # caching for this load, never the source itself.
             all_sources_resolved = False
             continue
+        # In a file: URI the filename ends at the first "#" or "?" (everything
+        # after it is a fragment or query), while a literal file can contain
+        # those characters. Reserve the truncated spelling too, so neither
+        # interpretation can alias a source sidecar.
+        delimited = []
+        for delimiter in ("#", "?"):
+            if delimiter in decoded_configured:
+                delimited = [decoded_configured.split(delimiter, 1)[0]]
+                break
         try:
             # strict=True: an unresolvable component (an EIO, a symlink loop)
             # must be an error, not a silently echoed path (non-strict
@@ -657,7 +666,7 @@ def codex_records(
             # skipped for this load rather than risking its sidecars.
             all_sources_resolved = False
             continue
-        for spelling in dict.fromkeys(spellings):
+        for spelling in dict.fromkeys([*spellings, *delimited]):
             source_paths.append(spelling)
             source_paths.extend(f"{spelling}{suffix}" for suffix in ("-wal", "-shm", "-journal"))
     reserved = (
