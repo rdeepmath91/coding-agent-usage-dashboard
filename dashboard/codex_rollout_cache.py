@@ -635,7 +635,13 @@ def _readonly_classify(source: str, immutable: bool) -> tuple[int, bool]:
             return 0, True
         # Any other SQLite error is indeterminate, not a verdict.
         return _CHILD_INDETERMINATE_EXIT, False
-    except (sqlite3.Error, ValueError):
+    except (sqlite3.DatabaseError, ValueError) as error:
+        if isinstance(error, sqlite3.DatabaseError) and not isinstance(error, sqlite3.OperationalError):
+            # A malformed image is a verdict, not an I/O accident: the file
+            # cannot be ours (SQLite says its pages are corrupt), so refuse it
+            # instead of reporting indeterminate, which the parent treats as
+            # acceptable while a WAL is pending.
+            return 0, False
         # Indeterminate: reported separately so the parent never remembers it.
         return _CHILD_INDETERMINATE_EXIT, False
     finally:
@@ -734,7 +740,11 @@ def _classify_copy(source: str, scratch: str) -> int:
             and not _wal_names_future_or_foreign(source)
         ):
             return immutable
-    if immutable == 1 and not pending_journal:
+    if immutable == 1 and not pending_journal and not _wal_is_pending(source):
+        # A WAL that holds committed frames can only be judged by the live
+        # view below: the immutable read ignores it, so accepting here would
+        # trust a WAL that was never classified (a foreign one can checkpoint
+        # an unrelated page over an index).
         return immutable
     if not (os.path.lexists(source + "-wal") or pending_journal):
         # Nothing pending: the immutable view was the whole truth.
@@ -752,6 +762,14 @@ def _classify_copy(source: str, scratch: str) -> int:
     # exactly as it was.
     live, needs_recovery = _readonly_classify_copy_in(source, scratch)
     if live == 1:
+        # The schema is ours, but a valid-looking WAL can still checkpoint an
+        # unrelated page over one of our index pages: a schema-only check
+        # passes while integrity fails. Run the full check on this private
+        # copy before accepting the WAL view (the original is never touched,
+        # and the copy is deleted after). It is a full scan, so it stays on
+        # this rare path: a database with no pending WAL never reaches it.
+        if os.path.lexists(source + "-wal") and not _copy_is_intact(scratch):
+            return 0
         return live
     if needs_recovery:
         # A hot journal left by an interrupted write can only be rolled back by
@@ -760,6 +778,42 @@ def _classify_copy(source: str, scratch: str) -> int:
         # recoverable state rather than a foreign database.
         return _CHILD_RECOVERY_EXIT
     return live
+
+
+def _wal_is_pending(database: str) -> bool:
+    """Whether database's -wal holds at least one committed frame.
+
+    A zero-length WAL (SQLite's leftover after an interrupted WAL setup) adds
+    nothing, so the immutable view is the whole truth for it. Any nonempty WAL
+    must be judged by the live view instead, because the immutable read skips
+    it entirely. Only the file's size is read here, never its content.
+    """
+    try:
+        return os.lstat(database + "-wal").st_size > 0
+    except OSError:
+        return False
+
+
+def _copy_is_intact(scratch: str) -> bool:
+    """Whether the private probe copy in scratch passes PRAGMA integrity_check.
+
+    A schema-only classification passes for a WAL that checkpointed an
+    unrelated table page over one of our index pages, so the combined image is
+    checked before the WAL view is trusted. Runs on a throwaway copy, never on
+    the original; an unreadable copy counts as not intact.
+    """
+    copy = Path(scratch, "probe.sqlite3")
+    try:
+        connection = sqlite3.connect(f"file:{quote(str(copy))}?mode=ro", uri=True, timeout=0.1)
+    except (sqlite3.Error, ValueError):
+        return False
+    try:
+        result = connection.execute("PRAGMA integrity_check").fetchone()
+        return bool(result) and str(result[0]) == "ok"
+    except sqlite3.Error:
+        return False
+    finally:
+        connection.close()
 
 
 def _wal_names_future_or_foreign(database: str) -> bool:
@@ -1231,10 +1285,17 @@ def _classify_schema(connection: sqlite3.Connection) -> str | None:
             return None
         if not tables:
             # A database with no schema at all is only plausibly ours when it
-            # carries no version either: a versioned but tableless file is
-            # someone else's (this cache never writes a version without its
-            # table).
-            return "empty" if not rows and version == 0 else None
+            # carries no evidence of having been initialized by anything else:
+            # no version, no schema changes, no auto_vacuum setting (a plain
+            # VACUUM of an unrelated file leaves all three behind).
+            if rows or version != 0:
+                return None
+            try:
+                schema_version = int(connection.execute("PRAGMA schema_version").fetchone()[0])
+                auto_vacuum = int(connection.execute("PRAGMA auto_vacuum").fetchone()[0])
+            except (sqlite3.Error, ValueError, TypeError):
+                return None
+            return "empty" if schema_version == 0 and auto_vacuum == 0 else None
         # table_xinfo adds hidden rows (generated columns) that table_info omits.
         columns = tuple(
             (row[1], str(row[2]).upper(), int(row[3]), row[4], int(row[5]))
@@ -1403,10 +1464,19 @@ class CodexRolloutCache:
             if self.path.is_symlink():
                 self.path = None
                 return
-            # Before the lock or any SQLite handle: the header read opens and
-            # closes a descriptor, which would release this process's locks
-            # on the file if one existed.
-            self._page_size_before = _page_size_of(_main_header(self.path))
+            # Before anything can open it: a FIFO or device would block or
+            # misbehave on open (a FIFO with no writer hangs os.open forever),
+            # so only a regular file or an absent path is ever considered.
+            try:
+                info = os.lstat(self.path)
+            except FileNotFoundError:
+                info = None
+            except OSError:
+                self.path = None
+                return
+            if info is not None and not stat_module.S_ISREG(info.st_mode):
+                self.path = None
+                return
             reservation = _reserve(reserved_paths)
             for candidate in (
                 self.path,
@@ -1614,6 +1684,17 @@ class CodexRolloutCache:
                             return
                     guard = sqlite3.connect(f"file:{quote(str(self.path))}?mode=ro", uri=True, timeout=0.1)
                     guard.execute("SELECT COUNT(*) FROM sqlite_schema").fetchone()
+                    # Read from the guard itself, never by opening the file: any
+                    # open/close in this process would release the POSIX locks
+                    # its other connections hold (measured cross-process).
+                    # The guard does not change it (measured), and _unwind
+                    # needs it to recognise a guard-created wal-index.
+                    try:
+                        guard_page_size = int(guard.execute("PRAGMA page_size").fetchone()[0])
+                    except (sqlite3.Error, ValueError, TypeError):
+                        guard_page_size = 0
+                    if guard_page_size > 0:
+                        self._page_size_before = guard_page_size
                     # The live view includes WAL content: a future version or a
                     # foreign schema committed only into the WAL would otherwise
                     # reach the read-write open below (whose close checkpoints
@@ -1804,7 +1885,7 @@ class CodexRolloutCache:
             # and delete a pre-existing WAL (and change the main file).
             self._release_guard()
             self._version_before_migration = None
-        except (OSError, sqlite3.Error, ValueError):
+        except (OSError, sqlite3.Error, ValueError, NotImplementedError):
             self._unwind(mode_before, self._modes_before)
             self._disable()
         finally:
@@ -2024,14 +2105,17 @@ class CodexRolloutCache:
                 # identity a concurrent opener compares against.
                 os.chmod(candidate, 0o600, follow_symlinks=False)
                 changed.append((candidate, original_mode))
-            except OSError:
+            except (OSError, NotImplementedError):
                 # All or nothing: restore each file's own original mode, so a
                 # refused cache is left exactly as it was found (never more
-                # permissive than before).
+                # permissive than before). NotImplementedError is a platform
+                # without no-follow chmod support: the cache is skipped rather
+                # than the whole source disabled, and the no-follow requirement
+                # is never weakened.
                 for done, mode in changed:
                     try:
                         os.chmod(done, mode, follow_symlinks=False)
-                    except OSError:
+                    except (OSError, NotImplementedError):
                         pass
                 return False
         return True
