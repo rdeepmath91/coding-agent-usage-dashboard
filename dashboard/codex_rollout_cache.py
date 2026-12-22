@@ -254,6 +254,13 @@ def _shm_header_ok(path: Path, head: bytes, size: int, db_page_size: int = 0, wa
             return remaining == 0 or not handle.read(1)
     else:
         return False
+    # The wal-index header carries the WAL's salt at 32:40 (two big-endian
+    # integers), copied from the WAL header's 16:24. A mismatch proves the
+    # index belongs to a different WAL, whatever the page size says, so this
+    # runs before the zero-page-size shortcut below.
+    if wal_salt is not None and len(head) >= 40 and head[32:40] != b"\x00" * 8:
+        if head[32:40] != wal_salt:
+            return False
     page_size = int.from_bytes(head[14:16], order)
     if page_size == 0:
         return True
@@ -261,12 +268,6 @@ def _shm_header_ok(path: Path, head: bytes, size: int, db_page_size: int = 0, wa
         page_size = 65536
     if not (512 <= page_size <= 65536 and page_size % 512 == 0 and page_size & (page_size - 1) == 0):
         return False
-    # The wal-index header carries the WAL's salt at 32:40 (two big-endian
-    # integers), copied from the WAL header's 16:24. A mismatch proves the
-    # index belongs to a different WAL, whatever the page size says.
-    if wal_salt is not None and len(head) >= 40 and head[32:40] != b"\x00" * 8:
-        if head[32:40] != wal_salt:
-            return False
     # The wal-index names the page size of the database it belongs to: an
     # unrelated -shm names a different one.
     return db_page_size == 0 or page_size == db_page_size
@@ -276,16 +277,20 @@ def _wal_salt(database: Path) -> bytes | None:
     """The WAL header's salts (bytes 16:24), or None if there is no WAL.
 
     The wal-index copies these from the WAL it indexes, so a mismatch proves
-    the index belongs to a different WAL. A short or failed read returns None
-    (unknown), never a wildcard.
+    the index belongs to a different WAL. An all-zero salt is SQLite's
+    uninitialized marker and is reported as None (unknown); an unreadable or
+    short WAL returns b"" (unprovable), which callers must refuse rather than
+    treat as a wildcard.
     """
     try:
         with open(str(database) + "-wal", "rb") as handle:
             header = handle.read(32)
+    except FileNotFoundError:
+        return None
     except OSError:
-        return None
+        return b""
     if len(header) < 32:
-        return None
+        return b""
     salt = header[16:24]
     return None if salt == b"\x00" * 8 else salt
 
@@ -431,7 +436,12 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
         # Without a valid nonzero main page size the wal-index cannot be shown
         # to belong to this database: refuse rather than wildcard it.
         return False
-    if not _shm_header_ok(Path(sidecar), head, size, page_size, _wal_salt(database)):
+    salt = _wal_salt(database)
+    if salt == b"":
+        # A WAL that could not be read proves nothing: refuse rather than
+        # treat the salt as a wildcard.
+        return False
+    if not _shm_header_ok(Path(sidecar), head, size, page_size, salt):
         return False
     # A wal-index beside no WAL at all is evidence against ownership: SQLite
     # keeps one only while a WAL exists (it deletes both together on the last
@@ -2397,12 +2407,12 @@ class CodexRolloutCache:
         try:
             # Another process may have migrated while this one waited for the lock.
             version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-            if version > CACHE_SCHEMA_VERSION:
+            if version >= CACHE_SCHEMA_VERSION:
+                # Nothing left for this open to migrate: do not let a later
+                # refusal reset a version this instance did not set.
+                self._version_before_migration = None
                 connection.rollback()
-                return False
-            if version == CACHE_SCHEMA_VERSION:
-                connection.rollback()
-                return True
+                return version == CACHE_SCHEMA_VERSION
             kind = _classify_schema(connection)
             if kind is None:
                 connection.rollback()
@@ -2705,15 +2715,22 @@ class CodexRolloutCache:
         except OSError:
             return None
         deadline = time.monotonic() + _INIT_LOCK_TIMEOUT_SECONDS
-        while True:
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return descriptor
-            except OSError:
-                if time.monotonic() >= deadline:
-                    os.close(descriptor)
-                    return None
-                time.sleep(0.01)
+        try:
+            while True:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = descriptor
+                    descriptor = -1
+                    return acquired
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        return None
+                    time.sleep(0.01)
+        finally:
+            # Any exit that did not hand the descriptor to the caller (timeout,
+            # an interrupted sleep, any other exception) closes it here.
+            if descriptor >= 0:
+                os.close(descriptor)
 
     @staticmethod
     def _release_init_lock(descriptor: int | None) -> None:
@@ -3025,6 +3042,10 @@ class CodexRolloutCache:
             ).fetchone()
         except sqlite3.Error:
             self._disable()
+            return self._parse_safely(source_path, parser)
+        except MemoryError:
+            # A cache-only allocation failure must not disable the source: the
+            # rollout is still parsed directly (with caching kept for later).
             return self._parse_safely(source_path, parser)
         if cached is not None and (type(cached[7]) is not int or cached[5] is None):
             # Malformed metadata or a payload whose real size disagrees with

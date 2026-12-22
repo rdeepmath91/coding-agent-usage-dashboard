@@ -11,6 +11,7 @@ import datetime
 import json
 import os
 import sqlite3
+import urllib.parse
 from pathlib import Path
 
 from . import config
@@ -482,6 +483,17 @@ def _missing_source_spellings(configured: str) -> list[str]:
             head, name = os.path.split(prefix)
             if not name or head == prefix:
                 break
+            if os.path.islink(prefix):
+                # A dangling symlink: SQLite resolves it before opening, so its
+                # target (with the remaining tail) is the real spelling.
+                target = os.readlink(prefix)
+                if not os.path.isabs(target):
+                    target = os.path.join(head, target)
+                tail = [*tail[len(name):]] if tail[:1] == [name] else tail
+                return [
+                    os.path.normpath(os.path.join(target, *tail)),
+                    os.path.normpath(os.path.join(lexical)),
+                ]
             tail.insert(0, name)
             prefix = head
             continue
@@ -628,6 +640,19 @@ def codex_records(
         for spelling in dict.fromkeys(spellings):
             source_paths.append(spelling)
             source_paths.extend(f"{spelling}{suffix}" for suffix in ("-wal", "-shm", "-journal"))
+            # The dashboard reads these sources as file: URIs
+            # (sqlite3.connect(f"file:{path}?mode=ro", uri=True)), where
+            # percent-escapes are decoded: "Open%20Code.db" names
+            # "Open Code.db". Reserve the decoded spelling too, so a cache
+            # override cannot target the file SQLite actually opens.
+            try:
+                decoded = urllib.parse.unquote(spelling, errors="strict")
+            except (UnicodeDecodeError, ValueError):
+                all_sources_resolved = False
+                continue
+            if decoded != spelling:
+                source_paths.append(decoded)
+                source_paths.extend(f"{decoded}{suffix}" for suffix in ("-wal", "-shm", "-journal"))
     reserved = (
         all_rollout_paths
         + [row["rollout_path"] for row in rows if row["rollout_path"]]
