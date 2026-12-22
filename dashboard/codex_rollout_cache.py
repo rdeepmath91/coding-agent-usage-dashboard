@@ -99,9 +99,11 @@ _CHILD_INDETERMINATE_EXIT = 5
 # A hot-journal check copies the database; refuse anything implausibly large.
 _RECOVERY_COPY_LIMIT_BYTES = 256 * 1024 * 1024
 # How long an opener waits for another process's cache initialization before
-# giving up and parsing without the cache. Setup is milliseconds, so this is
-# generous; a stuck holder must not stall a dashboard request.
-_INIT_LOCK_TIMEOUT_SECONDS = 2.0
+# giving up and parsing without the cache. The whole Codex load has a 2 s
+# worker budget by default, so this must stay a small fraction of it: waiting
+# the whole budget would turn a contended open into a degraded result instead
+# of the promised uncached fallback. Setup itself is milliseconds.
+_INIT_LOCK_TIMEOUT_SECONDS = 0.2
 # SQLite integers are signed 64-bit: an aggregate beyond this overflows.
 _SQLITE_INT_MAX = 2**63 - 1
 # SQLite extended result codes for "a hot journal must be rolled back first".
@@ -280,6 +282,12 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
             return False
         page_size = int.from_bytes(head[8:12], "big")
         if page_size < 512 or page_size > 65536 or page_size & (page_size - 1):
+            return False
+        # The WAL declares the page size of the database it belongs to: one
+        # that disagrees belongs to a different database (and accepting it
+        # would let SQLite delete it on close).
+        db_page_size = _page_size_of(_main_header(database))
+        if db_page_size and page_size != db_page_size:
             return False
         # The format version is written as a real value; zero is not one SQLite
         # writes, so such a file is not a WAL.
@@ -755,6 +763,17 @@ def _recover_copy_in(source: str, scratch: str, signature: tuple) -> bool | None
         return None
     connection = sqlite3.connect(copy, timeout=0.1)
     try:
+        # A recovered copy must be internally consistent: a journal from
+        # another database can happen to recover to a cache-shaped schema
+        # while declaring a different size. `integrity_check` catches a
+        # copy whose declared extent disagrees with its actual content
+        # (and any other corruption) before the original is trusted.
+        try:
+            integrity = connection.execute("PRAGMA integrity_check").fetchone()
+        except sqlite3.Error:
+            return None
+        if not integrity or str(integrity[0]) != "ok":
+            return None
         # The recovered copy must itself be our cache (current, or legacy from
         # an interrupted migration): recovering a future or foreign database
         # in the original would modify it.
@@ -1316,12 +1335,29 @@ class CodexRolloutCache:
                     return
                 missing = missing.parent
             self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            # The lock is taken before anything is created, not only before
+            # mutating an existing file: a creator that skipped it could record
+            # modes for a file another process then initialized, and a later
+            # unwind would restore stale modes over that process's work. It is
+            # held for the whole setup section and released in the finally.
+            self._init_lock = self._acquire_init_lock(self.path)
+            if self._init_lock is None and fcntl is not None:
+                # Another opener is initializing this cache: parse without it
+                # rather than race its permission changes.
+                self.path = None
+                return
             # A commit between preflight and the live open could still turn an
             # accepted database into a future-version one, and a live open would
             # checkpoint it before any pragma could see it. The stat signature
             # touches nothing; if it changed (or a sidecar appeared), preflight's
             # verdict no longer applies and the open is refused (the next call
             # re-probes). -shm is excluded because readers update it.
+            # The permission snapshot is taken before the preflight probe as
+            # well as before the guard: a read-only SQLite connection can change
+            # a zero-length WAL's permissions to match the database, and a later
+            # refusal must restore what was there before that.
+            if self._modes_before is None:
+                self._modes_before = _current_modes(self.path)
             guard: sqlite3.Connection | None = None
             if exists:
                 before = {entry[0]: entry for entry in signature_at_preflight}
@@ -1377,17 +1413,7 @@ class CodexRolloutCache:
                 # it is the live view used to classify. It is kept for the whole
                 # initialization and closed before any later SQLite call, so
                 # nothing this process does can invalidate a later comparison.
-                #
-                # From here on setup may tighten permissions, switch to WAL or
-                # unwind those changes, so it runs under a short bounded lock
-                # (see _acquire_init_lock). The preflight above is read-only
-                # and stays lock-free.
-                self._init_lock = self._acquire_init_lock(self.path)
-                if self._init_lock is None and fcntl is not None:
-                    # Another opener is initializing this cache: parse without
-                    # it rather than race its permission changes.
-                    self.path = None
-                    return
+                # The initialization lock taken above is still held here.
                 try:
                     # The modes are captured before the guard connects: a
                     # read-only SQLite connection can itself change a
@@ -1448,17 +1474,20 @@ class CodexRolloutCache:
             # view includes WAL content that an immutable read would miss.
             kind = _classify_schema(connection)
             if kind is None:
+                self._unwind(None, self._modes_before)
                 self._disable()
                 return
             version = int(connection.execute("PRAGMA user_version").fetchone()[0])
             if version > CACHE_SCHEMA_VERSION:
                 # A future schema is someone else's file: refuse before any chmod.
+                self._unwind(None, self._modes_before)
                 self._disable()
                 return
             if version == CACHE_SCHEMA_VERSION and kind != "current":
                 # Version 2 must have the current schema; anything else (an empty
                 # or legacy table marked v2) is refused before chmod or a journal
                 # mode change.
+                self._unwind(None, self._modes_before)
                 self._disable()
                 return
             # Size metadata is validated before any persistent change: a cache
@@ -1466,6 +1495,7 @@ class CodexRolloutCache:
             # chmodded, migrated or switched to WAL. Only a current schema has
             # the column (a new or legacy database is initialized below).
             if kind == "current" and not _size_metadata_valid(connection):
+                self._unwind(None, self._modes_before)
                 self._disable()
                 return
             # A completed v2 cache has no pending backfill: a non-empty payload
@@ -1476,15 +1506,18 @@ class CodexRolloutCache:
             pending = _pending_backfill_count(connection) if kind == "current" else 0
             if kind == "current" and pending is None:
                 # An indeterminate count cannot prove the cache is healthy.
+                self._unwind(None, self._modes_before)
                 self._disable()
                 return
             if kind == "current" and version == CACHE_SCHEMA_VERSION and pending != 0:
+                self._unwind(None, self._modes_before)
                 self._disable()
                 return
             # The aggregate the migration would produce is validated here too:
             # discovering an overflow inside the migration would happen after
             # the first chmod.
             if kind == "current" and pending and not _projected_total_valid(connection):
+                self._unwind(None, self._modes_before)
                 self._disable()
                 return
             # Migration writes usage payloads, so its targets are made private
@@ -1562,6 +1595,7 @@ class CodexRolloutCache:
                 return
             if not self._prune_if_needed():
                 self._unwind(mode_before, self._modes_before)
+                self._disable()
                 return
         except (OSError, sqlite3.Error, ValueError):
             self._unwind(mode_before, self._modes_before)
@@ -2148,12 +2182,15 @@ class CodexRolloutCache:
         if connection is None:
             return False
         if not force and self._entry_count <= MAX_CACHE_ENTRIES and self._event_bytes <= MAX_CACHE_BYTES:
-            return True
+            # Nothing to prune, but this is still a successful prune: pending
+            # writes are committed exactly as before.
+            self._maybe_commit(force=force)
+            return self._connection is not None
         # Another instance's committed writes are visible through data_version.
         version_before = self._data_version()
         self._sync_counts(version_before)
         if self._connection is None:
-            return
+            return False
         if self._entry_count <= MAX_CACHE_ENTRIES and self._event_bytes <= MAX_CACHE_BYTES:
             self._maybe_commit(force=force)
             return True
@@ -2173,8 +2210,9 @@ class CodexRolloutCache:
                 for rowid, byte_count in rows:
                     byte_count = _row_bytes(byte_count)
                     if byte_count is None:
-                        self._disable()
-                        return
+                        # Leave the connection usable: the caller unwinds
+                        # the journal mode and permissions it changed.
+                        return False
                     if not kept:
                         # Keep the newest entry if it fits the hard caps, even when
                         # it alone exceeds the low-water target.
@@ -2198,7 +2236,7 @@ class CodexRolloutCache:
                 # eviction); anything newer is re-read on the next check.
                 self._data_version_seen = version_before
         except sqlite3.Error:
-            self._disable()
+            # Same: no _disable here, so the caller can still restore state.
             return False
         return self._connection is not None
 
