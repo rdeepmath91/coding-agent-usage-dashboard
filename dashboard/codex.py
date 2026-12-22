@@ -583,8 +583,13 @@ def codex_records(
             resolved = os.path.realpath(configured, strict=True)
         except FileNotFoundError:
             # A source that does not exist cannot be aliased: reserve its
-            # spelling anyway, and keep caching.
-            source_paths.append(os.path.abspath(configured))
+            # spelling anyway, and keep caching. abspath can itself fail (a
+            # removed working directory), and that failure must not escape
+            # the handler: an unidentifiable source disables caching instead.
+            try:
+                source_paths.append(os.path.abspath(configured))
+            except (OSError, ValueError):
+                all_sources_resolved = False
             continue
         except (OSError, ValueError, RecursionError):
             # A source whose identity is unknown might be aliased: caching is

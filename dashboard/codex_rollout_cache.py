@@ -2976,21 +2976,25 @@ class CodexRolloutCache:
             return []
 
         try:
+            # The payload is only transferred when it fits the entry limit:
+            # events_bytes is a stored integer column, so the CASE is decided
+            # without reading the payload, and an oversized (corrupt) row costs
+            # nothing in this process.
             cached = connection.execute(
                 f"""
-                SELECT device, inode, size, mtime_ns, ctime_ns, events_json, parsed_at_ns
+                SELECT device, inode, size, mtime_ns, ctime_ns,
+                       CASE WHEN events_bytes <= ?
+                            THEN events_json ELSE NULL END,
+                       parsed_at_ns, events_bytes
                 FROM {_TABLE} WHERE path = ?
                 """,
-                (cache_key,),
+                (MAX_EVENT_CACHE_BYTES, cache_key),
             ).fetchone()
         except sqlite3.Error:
             self._disable()
             return self._parse_safely(source_path, parser)
-        if cached is not None and len(cached[5] or b"") > MAX_EVENT_CACHE_BYTES:
-            # Checked here, after fetchone (SQLite materializes the row), but
-            # before any JSON decode: a corrupt oversized payload is deleted
-            # rather than parsed. The row transfer itself is bounded by the
-            # store's own size limit.
+        if cached is not None and cached[7] > MAX_EVENT_CACHE_BYTES:
+            # Oversized: delete it and reparse rather than decode a bad row.
             self._delete(cache_key)
             cached = None
 
