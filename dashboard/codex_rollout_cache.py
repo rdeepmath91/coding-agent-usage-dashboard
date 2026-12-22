@@ -708,6 +708,12 @@ def _classify_copy(source: str, scratch: str) -> int:
     if not (os.path.lexists(source + "-wal") or pending_journal):
         # Nothing pending: the immutable view was the whole truth.
         return immutable
+    # A WAL can only add to a main database's committed state, never replace
+    # its identity: a main file that is definitively foreign or from a future
+    # version stays foreign/future, whatever a cache-shaped WAL beside it says
+    # (accepting its WAL view would rewrite the main file and delete the WAL).
+    if immutable not in (1, _CHILD_INDETERMINATE_EXIT):
+        return immutable
     # A pending WAL or journal needs the normal read-only view, which sees
     # committed WAL content (but never recovers anything). It runs on a
     # private copy: even a read-only SQLite open chmods a zero-length -wal to
@@ -829,10 +835,26 @@ def _recover_copy_in(source: str, scratch: str, signature: tuple) -> bool | None
         # to (only a complete, committed VACUUM can, and that leaves no hot
         # journal): a recovered copy with a different page size came from
         # another database, whatever its schema looks like afterwards.
-        copy_page_size = int.from_bytes(_main_header(copy)[16:18], "big") if len(_main_header(copy)) >= 100 else 0
+        copy_page_size = _page_size_of(_main_header(copy))
         source_page_size = _page_size_of(_main_header(Path(source)))
         if copy_page_size and source_page_size and copy_page_size != source_page_size:
             return None
+        # Same for the database size a finalized journal declares: it is the
+        # extent of the database that journal belongs to, so a copy whose
+        # declared extent differs from the source's is a foreign recovery
+        # however consistent it looks. (An unfinalized journal declares
+        # 0xffffffff, SQLite's "records to end of file" sentinel, which says
+        # nothing and is skipped.)
+        journal = Path(str(copy) + "-journal")
+        try:
+            journal_head = journal.read_bytes()[:28] if journal.exists() else b""
+        except OSError:
+            return None
+        if len(journal_head) >= 20 and journal_head[:8] == _ROLLBACK_JOURNAL_MAGIC:
+            declared_pages = int.from_bytes(journal_head[16:20], "big")
+            source_pages = Path(source).stat().st_size // (source_page_size or 1)
+            if declared_pages not in (0, 0xFFFFFFFF) and declared_pages != source_pages:
+                return None
         # The recovered copy must itself be our cache (current, or legacy from
         # an interrupted migration): recovering a future or foreign database
         # in the original would modify it.
@@ -1217,6 +1239,11 @@ def _reserve(reserved: Iterable[str]) -> tuple[set[str], set[tuple[int, int]], b
         except ValueError:
             # Embedded NUL: not a filesystem path, so it cannot be aliased.
             continue
+        except TypeError:
+            # A non-path value (an untyped column can hold an int): it names
+            # no file, so it cannot be aliased either, and it must not take
+            # the whole source down.
+            continue
         except OSError:
             uncertain = True
             continue
@@ -1424,8 +1451,10 @@ class CodexRolloutCache:
                 after = {entry[0]: entry for entry in _signature(self.path)}
                 # A file present before must be present and identical now, so a
                 # replacement is refused. A file absent before may only appear
-                # as a transient SQLite artifact (a -shm, or an empty -wal from
-                # the read-only probe), never with committed content.
+                # as a transient SQLite artifact: a -shm (readers update it), or
+                # an *empty* -wal. A nonempty -wal that was not there before is
+                # refused: nothing in this process creates one any more (the
+                # probe runs on a private copy), so it came from elsewhere.
                 allowed_new = {"-wal": lambda value: value[3] == 0, "-shm": lambda value: True}
                 for key, old in before.items():
                     new = after.get(key)
@@ -1437,6 +1466,21 @@ class CodexRolloutCache:
                     if not old_present and new_present:
                         allowed = allowed_new.get(key[len(str(self.path)):])
                         if allowed is None or not allowed(new):
+                            self.path = None
+                            return
+                        # An allowed-new sidecar must still be a plain,
+                        # unshared file that names no rollout: SQLite would
+                        # overwrite a hardlinked one.
+                        try:
+                            appeared = os.lstat(key)
+                        except OSError:
+                            self.path = None
+                            return
+                        if (
+                            not stat_module.S_ISREG(appeared.st_mode)
+                            or appeared.st_nlink > 1
+                            or _aliases(Path(key), reservation)
+                        ):
                             self.path = None
                             return
                 # -shm is excluded from the signature (readers update it), but a
@@ -2082,11 +2126,46 @@ class CodexRolloutCache:
             if (info.st_dev, info.st_ino) != identity:
                 # Replaced by another instance: its state is not ours to undo.
                 continue
-            if stat_module.S_IMODE(info.st_mode) != 0o600:
-                # Something else has changed the mode since: leave it.
+            current = stat_module.S_IMODE(info.st_mode)
+            if current == mode:
                 continue
+            if current == 0o600 or suffix:
+                # Either still the tightened 0600 this attempt set, or a
+                # sidecar the guard probe widened/recreated: restore it.
+                try:
+                    os.chmod(path, mode, follow_symlinks=False)
+                except OSError:
+                    pass
+        # A guard probe can also create sidecars that did not exist before.
+        # The whole setup section holds the init lock, so an unrecorded one
+        # here can only be this attempt's artifact. Remove a -shm that is a
+        # plain, unshared wal-index of this database's page size, and a -wal
+        # only when it is empty (an interrupted setup can leave the pair).
+        recorded = {suffix for suffix, _, _ in modes_before}
+        page_size = _page_size_of(_main_header(Path(str(self.path))))
+        for suffix in ("-shm", "-wal"):
+            if suffix in recorded:
+                continue
+            path = str(self.path) + suffix
             try:
-                os.chmod(path, mode, follow_symlinks=False)
+                info = os.lstat(path)
+            except OSError:
+                continue
+            if not stat_module.S_ISREG(info.st_mode) or info.st_nlink > 1:
+                continue
+            if suffix == "-wal":
+                if info.st_size:
+                    continue
+            else:
+                try:
+                    with open(path, "rb") as handle:
+                        head = handle.read(128)
+                except OSError:
+                    continue
+                if not _shm_header_ok(Path(path), head, info.st_size, page_size):
+                    continue
+            try:
+                os.unlink(path)
             except OSError:
                 pass
 
