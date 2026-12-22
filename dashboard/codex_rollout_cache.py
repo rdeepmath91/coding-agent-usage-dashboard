@@ -98,11 +98,6 @@ _CHILD_RECOVERY_EXIT = 4
 _CHILD_INDETERMINATE_EXIT = 5
 # A hot-journal check copies the database; refuse anything implausibly large.
 _RECOVERY_COPY_LIMIT_BYTES = 256 * 1024 * 1024
-
-# Descriptors kept open on purpose by _main_header_without_locks: closing any
-# descriptor for a file releases this process's POSIX locks on it, so these are
-# never closed (one small read-only descriptor per inspected database).
-_HEADER_DESCRIPTORS: dict[str, int] = {}
 # How long an opener waits for another process's cache initialization before
 # giving up and parsing without the cache. The whole Codex load has a 2 s
 # worker budget by default, so this must stay a small fraction of it: waiting
@@ -295,7 +290,7 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
         # The WAL declares the page size of the database it belongs to: one
         # that disagrees belongs to a different database (and accepting it
         # would let SQLite delete it on close).
-        db_page_size = _page_size_of(_main_header_without_locks(database))
+        db_page_size = _page_size_of(_main_header(database))
         if db_page_size and page_size != db_page_size:
             return False
         # The format version is written as a real value; zero is not one SQLite
@@ -377,7 +372,7 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
     # behind, and a stale one must not make the cache permanently unreachable:
     # a reader recreates it. Its header must be structurally possible AND agree
     # with this database's page size: an unrelated -shm names its own.
-    page_size = _page_size_of(_main_header_without_locks(database))
+    page_size = _page_size_of(_main_header(database))
     if not _shm_header_ok(Path(sidecar), head, size, page_size):
         return False
     # A wal-index beside no WAL at all is evidence against ownership: SQLite
@@ -398,18 +393,19 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
 
 
 _NOATIME = getattr(os, "O_NOATIME", 0)
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
 def _header_open_flags() -> tuple[int, ...]:
     """Open flags for reading a header without disturbing the file.
 
-    O_NOFOLLOW refuses a symlink instead of following it. O_NOATIME (Linux
-    only) keeps the read from updating the file's ctime, which would
-    invalidate a signature comparison; the second entry is the fallback for
-    files it cannot open (EPERM when they belong to another user) and for
-    platforms that do not define it at all.
+    O_NOFOLLOW refuses a symlink instead of following it (where the platform
+    has it). O_NOATIME (Linux only) keeps the read from updating the file's
+    ctime, which would invalidate a signature comparison; the second entry is
+    the fallback for files it cannot open (EPERM when they belong to another
+    user) and for platforms that do not define it at all.
     """
-    return (os.O_RDONLY | os.O_NOFOLLOW | _NOATIME, os.O_RDONLY | os.O_NOFOLLOW)
+    return (os.O_RDONLY | _NOFOLLOW | _NOATIME, os.O_RDONLY | _NOFOLLOW)
 
 
 def _main_header(database: Path) -> bytes:
@@ -426,32 +422,6 @@ def _main_header(database: Path) -> bytes:
         finally:
             os.close(descriptor)
     return b""
-
-
-def _main_header_without_locks(database: Path) -> bytes:
-    """_main_header for a database this process may have a SQLite handle on.
-
-    Closing *any* descriptor for a file releases every POSIX fcntl lock this
-    process holds on it, including the ones a sqlite3 connection holds, so a
-    normal open/close can silently drop another connection's locks. Reading
-    through os.pread keeps the descriptor open and therefore releases nothing.
-    """
-    key = str(database)
-    descriptor = _HEADER_DESCRIPTORS.get(key)
-    if descriptor is None:
-        for flags in _header_open_flags():
-            try:
-                descriptor = os.open(database, flags)
-                break
-            except OSError:
-                continue
-        else:
-            return b""
-        _HEADER_DESCRIPTORS[key] = descriptor
-    try:
-        return os.pread(descriptor, 100, 0)
-    except OSError:
-        return b""
 
 
 def _page_size_of(header: bytes) -> int:
@@ -1260,7 +1230,11 @@ def _classify_schema(connection: sqlite3.Connection) -> str | None:
         if internal:
             return None
         if not tables:
-            return "empty" if not rows else None
+            # A database with no schema at all is only plausibly ours when it
+            # carries no version either: a versioned but tableless file is
+            # someone else's (this cache never writes a version without its
+            # table).
+            return "empty" if not rows and version == 0 else None
         # table_xinfo adds hidden rows (generated columns) that table_info omits.
         columns = tuple(
             (row[1], str(row[2]).upper(), int(row[3]), row[4], int(row[5]))
@@ -1399,6 +1373,13 @@ class CodexRolloutCache:
         # Set once initialization starts tightening permissions, so a later
         # refusal can put them back instead of leaving the cache half-secured.
         self._modes_before: tuple[tuple[str, int, tuple[int, int]], ...] | None = None
+        # The page size, read once before any SQLite handle exists: _unwind
+        # needs it to recognise a guard-created wal-index, and it must not
+        # open the database afterwards (closing a descriptor would release
+        # this process's SQLite locks on it).
+        self._page_size_before: int = 0
+        # The version found before a migration, so a refusal can put it back.
+        self._version_before_migration: int | None = None
         # Held only while setup mutates files; see _acquire_init_lock.
         self._init_lock: int | None = None
         self.path: Path | None = None
@@ -1422,6 +1403,10 @@ class CodexRolloutCache:
             if self.path.is_symlink():
                 self.path = None
                 return
+            # Before the lock or any SQLite handle: the header read opens and
+            # closes a descriptor, which would release this process's locks
+            # on the file if one existed.
+            self._page_size_before = _page_size_of(_main_header(self.path))
             reservation = _reserve(reserved_paths)
             for candidate in (
                 self.path,
@@ -1744,10 +1729,17 @@ class CodexRolloutCache:
                 self._unwind(None, self._modes_before)
                 self._disable()
                 return
+            # Connection-local, and set before the migration: a migration leaves
+            # its final step pending (see _commit_migration), and SQLite refuses
+            # to change the synchronous level inside a transaction. A reopened
+            # cache reverts to FULL without this.
+            connection.execute("PRAGMA synchronous = NORMAL")
             # The guard stays held through the migration: it is what keeps a
             # concurrent commit from being checkpointed into the main file
             # while this connection is still writing. It is released once the
             # cache is fully initialized (or refused).
+            if version < CACHE_SCHEMA_VERSION:
+                self._version_before_migration = version
             if version < CACHE_SCHEMA_VERSION and not self._initialize_schema(connection):
                 self._unwind(None, self._modes_before)
                 self._disable()
@@ -1762,8 +1754,6 @@ class CodexRolloutCache:
                 self._unwind(None, self._modes_before)
                 self._disable()
                 return
-            # Connection-local: a reopened cache reverts to FULL without this.
-            connection.execute("PRAGMA synchronous = NORMAL")
             mode_before = str(connection.execute("PRAGMA journal_mode").fetchone()[0]).lower()
             if mode_before != "wal":
                 try:
@@ -1813,6 +1803,7 @@ class CodexRolloutCache:
             # closed. Released earlier, a later refusal's close would checkpoint
             # and delete a pre-existing WAL (and change the main file).
             self._release_guard()
+            self._version_before_migration = None
         except (OSError, sqlite3.Error, ValueError):
             self._unwind(mode_before, self._modes_before)
             self._disable()
@@ -2187,6 +2178,25 @@ class CodexRolloutCache:
             return False
         return True
 
+    def _restore_version_if_migrated(self, connection: sqlite3.Connection) -> None:
+        """Put the pre-migration version back after a refusal.
+
+        The migration itself is committed (an interrupted one must stay
+        resumable), but a refused open must not leave the database marked as
+        fully migrated: the previous version mark is what the next open
+        expects to find, and the migration is idempotent.
+        """
+        version = self._version_before_migration
+        if version is None or version >= CACHE_SCHEMA_VERSION:
+            return
+        try:
+            if int(connection.execute("PRAGMA user_version").fetchone()[0]) != CACHE_SCHEMA_VERSION:
+                return
+            connection.execute(f"PRAGMA user_version = {version}")
+            connection.commit()
+        except sqlite3.Error:
+            pass
+
     def __enter__(self) -> CodexRolloutCache:
         return self
 
@@ -2214,6 +2224,8 @@ class CodexRolloutCache:
         mode the file did not have.
         """
         connection = self._connection
+        if connection is not None:
+            self._restore_version_if_migrated(connection)
         if connection is not None and mode_before is not None and mode_before != "wal":
             try:
                 # A failed prune can leave a transaction open; the journal mode
@@ -2251,7 +2263,7 @@ class CodexRolloutCache:
         # plain, unshared wal-index of this database's page size, and a -wal
         # only when it is empty (an interrupted setup can leave the pair).
         recorded = {suffix for suffix, _, _ in modes_before}
-        page_size = _page_size_of(_main_header_without_locks(Path(str(self.path))))
+        page_size = self._page_size_before
         for suffix in ("-shm", "-wal"):
             if suffix in recorded:
                 continue
@@ -2318,7 +2330,10 @@ class CodexRolloutCache:
         if fcntl is None:
             return None
         try:
-            descriptor = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_CLOEXEC)
+            descriptor = os.open(
+                path.parent,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0),
+            )
         except OSError:
             return None
         deadline = time.monotonic() + _INIT_LOCK_TIMEOUT_SECONDS
@@ -2599,16 +2614,22 @@ class CodexRolloutCache:
                 return []
         except (TypeError, ValueError):
             return []
-        cache_key = hashlib.sha256(
-            os.fsencode(os.path.abspath(source_path) + "\0" + _timezone_fingerprint())
-        ).hexdigest()
-
         connection = self._connection
         if connection is None:
             try:
                 os.stat(source_path)
             except (OSError, ValueError):
                 return []
+            return self._parse_safely(source_path, parser)
+
+        try:
+            # Only an active cache needs the key, and abspath can raise on a
+            # filesystem error (a removed working directory): that must cost
+            # this one record, not the whole uncached source.
+            cache_key = hashlib.sha256(
+                os.fsencode(os.path.abspath(source_path) + "\0" + _timezone_fingerprint())
+            ).hexdigest()
+        except (OSError, ValueError):
             return self._parse_safely(source_path, parser)
 
         try:
