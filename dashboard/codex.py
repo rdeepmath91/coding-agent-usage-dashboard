@@ -628,7 +628,9 @@ def codex_records(
         # name whenever an escape or a symlink is involved.
         try:
             decoded_configured = urllib.parse.unquote(configured, errors="strict")
-        except (UnicodeDecodeError, ValueError):
+        except (UnicodeDecodeError, ValueError, MemoryError):
+            # Undecodable or unallocatable: an unidentifiable source disables
+            # caching for this load, never the source itself.
             all_sources_resolved = False
             continue
         try:

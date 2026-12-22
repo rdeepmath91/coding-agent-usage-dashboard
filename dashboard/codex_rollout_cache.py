@@ -1048,12 +1048,22 @@ def _looks_like_sidecar(source: str) -> bool:
             continue
         base = source[: -len(suffix)]
         try:
-            if os.stat(base).st_size == 0:
-                return False
+            base_size = os.stat(base).st_size
+        except FileNotFoundError:
+            return False
+        except OSError:
+            # An unreadable owner is not an absent one: it may be another
+            # database's sidecar, so say so rather than allowing adoption.
+            return True
+        if base_size == 0:
+            return False
+        try:
             if os.stat(source).st_size == 0:
                 return True
-        except OSError:
+        except FileNotFoundError:
             return False
+        except OSError:
+            return True
     return False
 
 
@@ -2585,10 +2595,10 @@ class CodexRolloutCache:
             connection.execute(f"CREATE INDEX IF NOT EXISTS {_TABLE}_events_bytes ON {_TABLE}(events_bytes)")
             connection.execute(f"PRAGMA user_version = {CACHE_SCHEMA_VERSION}")
             connection.commit()
-        except sqlite3.Error:
+        except (sqlite3.Error, MemoryError):
             try:
                 connection.rollback()
-            except sqlite3.Error:
+            except (sqlite3.Error, MemoryError):
                 pass
             return False
         return True
@@ -2626,10 +2636,10 @@ class CodexRolloutCache:
                 return
             connection.execute(f"PRAGMA user_version = {version}")
             connection.commit()
-        except sqlite3.Error:
+        except (sqlite3.Error, MemoryError):
             try:
                 connection.rollback()
-            except sqlite3.Error:
+            except (sqlite3.Error, MemoryError):
                 pass
 
     def __enter__(self) -> CodexRolloutCache:
@@ -2862,6 +2872,16 @@ class CodexRolloutCache:
         connection = self._connection
         if connection is None:
             return
+        # Clamp to SQLite's signed 64-bit range: a filesystem id can be larger
+        # (an unsigned inode), and binding it raw raises OverflowError, which
+        # would disable the cache. The clamp only makes the condition more
+        # conservative (a clamped id never equals a different real one).
+        _SIGNED_MAX = (1 << 63) - 1
+        _SIGNED_MIN = -(1 << 63)
+
+        def _bindable(value):
+            return max(_SIGNED_MIN, min(_SIGNED_MAX, int(value)))
+
         try:
             if only_if_changed_since is None:
                 row = connection.execute(
@@ -2876,7 +2896,7 @@ class CodexRolloutCache:
                     f"""SELECT events_bytes FROM {_TABLE}
                         WHERE path = ?
                           AND (device, inode, size, mtime_ns, ctime_ns) = (?, ?, ?, ?, ?)""",
-                    (path, *only_if_changed_since),
+                    (path, *(_bindable(part) for part in only_if_changed_since)),
                 ).fetchone()
             if row is None:
                 return
@@ -2884,7 +2904,17 @@ class CodexRolloutCache:
             if byte_count is None:
                 self._disable()
                 return
-            connection.execute(f"DELETE FROM {_TABLE} WHERE path = ?", (path,))
+            if only_if_changed_since is None:
+                connection.execute(f"DELETE FROM {_TABLE} WHERE path = ?", (path,))
+            else:
+                # The DELETE repeats the same condition: a newer commit between
+                # the SELECT above and this statement must not be deleted.
+                connection.execute(
+                    f"""DELETE FROM {_TABLE}
+                        WHERE path = ?
+                          AND (device, inode, size, mtime_ns, ctime_ns) = (?, ?, ?, ?, ?)""",
+                    (path, *(_bindable(part) for part in only_if_changed_since)),
+                )
             self._entry_count -= 1
             self._event_bytes -= byte_count
             self._pending_writes += 1
@@ -3093,10 +3123,10 @@ class CodexRolloutCache:
             return []
         connection = self._connection
         if connection is None:
-            try:
-                os.stat(source_path)
-            except (OSError, ValueError):
-                return []
+            # No cache to consult: always parse. A failed stat is not proof of
+            # absence (a transient EIO would otherwise silently drop the
+            # record), and _parse_safely already turns a real missing file
+            # into an empty result.
             return self._parse_safely(source_path, parser)
 
         try:
@@ -3106,7 +3136,7 @@ class CodexRolloutCache:
             cache_key = hashlib.sha256(
                 os.fsencode(os.path.abspath(source_path) + "\0" + _timezone_fingerprint())
             ).hexdigest()
-        except (OSError, ValueError):
+        except (OSError, ValueError, MemoryError):
             return self._parse_safely(source_path, parser)
 
         try:
@@ -3182,6 +3212,10 @@ class CodexRolloutCache:
                     else:
                         if _is_cached_events(events):
                             return events
+                        # A rejected decode must not stay referenced during the
+                        # reparse below: under memory pressure it would make
+                        # the direct parse fail too.
+                        events = None
                         self._delete(cache_key)
 
         # The cached payload (if any) is no longer needed: drop the reference
@@ -3200,9 +3234,17 @@ class CodexRolloutCache:
         try:
             events = parser(source_path)
         except OSError:
-            self._delete(cache_key)
+            # A failed parse must not delete a newer entry another instance
+            # committed while we were parsing.
+            self._delete(cache_key, only_if_changed_since=signature)
             return []
-        if not _is_cached_events(events):
+        try:
+            valid = _is_cached_events(events)
+        except MemoryError:
+            # Validating is part of the optional cache: on an allocation
+            # failure keep the parsed events and cache nothing.
+            return events
+        if not valid:
             self._delete(cache_key)
             return events
         try:
