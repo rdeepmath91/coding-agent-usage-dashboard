@@ -101,10 +101,11 @@ _CHILD_RECOVERY_EXIT = 4
 # A child that could not decide (an I/O error, a lock): never memoized as foreign.
 _CHILD_INDETERMINATE_EXIT = 5
 # A hot-journal or WAL check copies the database; refuse anything implausibly
-# large. It must exceed MAX_CACHE_BYTES plus the largest sidecars (a cache at
-# its own limit is valid, and its WAL can be as large as a checkpoint's worth
-# of pages), so a valid cache is never permanently uncacheable for its size.
-_RECOVERY_COPY_LIMIT_BYTES = MAX_CACHE_BYTES + MAX_CACHE_BYTES // 4
+# large. It must exceed MAX_CACHE_BYTES plus the largest sidecars: a cache at its
+# own limit is valid, and its WAL can legitimately be several times the main
+# file (SQLite's default journal_size_limit allows a WAL up to ~4x the database),
+# so 3x is a bound a valid cache practically never reaches.
+_RECOVERY_COPY_LIMIT_BYTES = 3 * MAX_CACHE_BYTES
 # SQLite's compiled-in default cache size (sqlite3_open does not change it), so
 # a tableless file storing anything else was configured by someone else.
 _DEFAULT_CACHE_SIZE = -2000
@@ -784,7 +785,7 @@ def _classify_copy(source: str, scratch: str) -> int:
         # trust a WAL that was never classified (a foreign one can checkpoint
         # an unrelated page over an index).
         return immutable
-    if not (os.path.lexists(source + "-wal") or pending_journal):
+    if not (_sidecar_exists(source + "-wal") or pending_journal):
         # Nothing pending: the immutable view was the whole truth.
         return immutable
     # A WAL can only add to a main database's committed state, never replace
@@ -811,7 +812,7 @@ def _classify_copy(source: str, scratch: str) -> int:
         # copy before accepting the WAL view (the original is never touched,
         # and the copy is deleted after). It is a full scan, so it stays on
         # this rare path: a database with no pending WAL never reaches it.
-        if os.path.lexists(source + "-wal") and not _copy_is_intact(scratch):
+        if _sidecar_exists(source + "-wal") and not _copy_is_intact(scratch):
             return 0
         return live
     if needs_recovery:
@@ -821,6 +822,21 @@ def _classify_copy(source: str, scratch: str) -> int:
         # recoverable state rather than a foreign database.
         return _CHILD_RECOVERY_EXIT
     return live
+
+
+def _sidecar_exists(path: str) -> bool:
+    """Whether a sidecar exists, treating a stat error as possible presence.
+
+    lexists reports an I/O error as absence, which would skip every later check
+    on a sidecar that may well be there; only FileNotFoundError means absent.
+    """
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
 
 
 def _wal_is_pending(database: str) -> bool:
@@ -1838,8 +1854,11 @@ class CodexRolloutCache:
                         return
             try:
                 connection = sqlite3.connect(self.path, timeout=0.1)
-            except sqlite3.Error:
-                # Do not leak the guard if the read-write open itself fails.
+            except (sqlite3.Error, OSError):
+                # Do not leak the guard if the read-write open itself fails
+                # (an OSError, not only a SQLite error, can come from connect:
+                # a leaked guard keeps the wal-index mapped and the next open
+                # can then crash on it).
                 if guard is not None:
                     guard.close()
                 raise
@@ -2401,25 +2420,28 @@ class CodexRolloutCache:
                 pass
 
     def _snapshot_journal(self) -> tuple[bytes, int] | None:
-        """The bytes and mode of a pre-existing small journal, or None.
+        """The bytes and mode of a pre-existing cleared journal, or None.
 
-        Only a journal small enough to be a cleared PERSIST header is kept: a
-        real hot journal is preserved by refusing before any journal-mode
-        change, and copying a large one would defeat the bounded budget.
+        Only a cleared (all-zero header) journal is kept: SQLite ignores it,
+        but a journal-mode switch or a guard close deletes it, so a refusal
+        should put it back. A real hot journal is never reinstalled: SQLite
+        recovers it, and restoring it afterwards would invalidate the
+        recovered database. A snapshot failure returns None and the journal is
+        left to SQLite, which never deletes a hot one without recovering it.
         """
         assert self.path is not None
         path = str(self.path) + "-journal"
         try:
             info = os.lstat(path)
-        except OSError:
-            return None
-        if not stat_module.S_ISREG(info.st_mode) or info.st_size > 64 * 1024:
-            return None
-        try:
+            if not stat_module.S_ISREG(info.st_mode) or info.st_size > 64 * 1024:
+                return None
             with open(path, "rb") as handle:
-                return handle.read(64 * 1024), stat_module.S_IMODE(info.st_mode)
+                data = handle.read(64 * 1024)
         except OSError:
             return None
+        if data != b"\x00" * len(data):
+            return None
+        return data, stat_module.S_IMODE(info.st_mode)
 
     def _restore_journal(self) -> None:
         """Put a pre-existing journal back if the setup removed it."""
@@ -2484,25 +2506,20 @@ class CodexRolloutCache:
             if (info.st_dev, info.st_ino) != identity[:2]:
                 # Replaced by another instance: its state is not ours to undo.
                 continue
-            if suffix == "-shm" and identity[2] < info.st_size and identity[2] < _WAL_INDEX_MIN_BYTES:
-                # A guard probe grew an existing wal-index in place (from empty,
-                # or from a smaller partial file). The recorded size is the
-                # exact prior state, so truncating restores it (a mode restore
-                # alone would leave a larger -shm that can make later opens
-                # refuse).
-                try:
-                    with open(path, "r+b") as handle:
-                        handle.truncate(identity[2])
-                except OSError:
-                    pass
-                try:
-                    info = os.lstat(path)
-                except OSError:
-                    continue
+            if suffix == "-shm" and identity[2] != info.st_size:
+                # NEVER truncate or extend a wal-index to restore its size:
+                # another SQLite reader may have it mapped, and its next access
+                # past the new end dies with SIGBUS (measured). A pre-existing
+                # file is left at the size SQLite itself gave it; its mode is
+                # still restored below. A file that did not exist before is
+                # unlinked further down (unlink is safe under a live mapping).
+                without_size = True
+            else:
+                without_size = False
             current = stat_module.S_IMODE(info.st_mode)
             if current == mode:
                 continue
-            if current == 0o600 or suffix:
+            if without_size or current == 0o600 or suffix:
                 # Either still the tightened 0600 this attempt set, or a
                 # sidecar the guard probe widened/recreated: restore it.
                 try:
@@ -2530,6 +2547,11 @@ class CodexRolloutCache:
                 continue
             if suffix == "-wal":
                 if info.st_size:
+                    continue
+                # An empty WAL next to a -shm is a consistent pair that SQLite
+                # leaves after an interrupted WAL setup, so it is kept as one:
+                # only remove the WAL when no -shm remains.
+                if _sidecar_exists(str(self.path) + "-shm"):
                     continue
             else:
                 try:
