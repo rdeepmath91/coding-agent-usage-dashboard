@@ -101,14 +101,20 @@ _CHILD_RECOVERY_EXIT = 4
 # A child that could not decide (an I/O error, a lock): never memoized as foreign.
 _CHILD_INDETERMINATE_EXIT = 5
 # A hot-journal or WAL check copies the database; refuse anything implausibly
-# large. It must exceed MAX_CACHE_BYTES (a cache at its own limit is valid), so
-# a cache is never permanently uncacheable just because it grew large.
-_RECOVERY_COPY_LIMIT_BYTES = MAX_CACHE_BYTES + 64 * 1024 * 1024
+# large. It must exceed MAX_CACHE_BYTES plus the largest sidecars (a cache at
+# its own limit is valid, and its WAL can be as large as a checkpoint's worth
+# of pages), so a valid cache is never permanently uncacheable for its size.
+_RECOVERY_COPY_LIMIT_BYTES = MAX_CACHE_BYTES + MAX_CACHE_BYTES // 4
 # SQLite's compiled-in default cache size (sqlite3_open does not change it), so
 # a tableless file storing anything else was configured by someone else.
 _DEFAULT_CACHE_SIZE = -2000
+# SQLite's build default page size for a freshly created database.
+_DEFAULT_PAGE_SIZE = 4096
 # Deeper than any real cache location; mkdir(parents=True) recurses per level.
 _MAX_MKDIR_DEPTH = 64
+# The smallest possible wal-index header+page: anything below was not a usable
+# wal-index, so a guard-grown file of that size can be truncated back exactly.
+_WAL_INDEX_MIN_BYTES = 32768
 # How long an opener waits for another process's cache initialization before
 # giving up and parsing without the cache. The whole Codex load has a 2 s
 # worker budget by default, so this must stay a small fraction of it: waiting
@@ -827,8 +833,12 @@ def _wal_is_pending(database: str) -> bool:
     """
     try:
         return os.lstat(database + "-wal").st_size > 0
-    except OSError:
+    except FileNotFoundError:
         return False
+    except OSError:
+        # An unreadable WAL is not an absent one: assume it may hold frames so
+        # every later check runs (and refuses when it cannot read it).
+        return True
 
 
 def _copy_is_intact(scratch: str) -> bool:
@@ -1356,9 +1366,17 @@ def _classify_schema(connection: sqlite3.Connection) -> str | None:
                 schema_version = int(connection.execute("PRAGMA schema_version").fetchone()[0])
                 auto_vacuum = int(connection.execute("PRAGMA auto_vacuum").fetchone()[0])
                 cache_size = int(connection.execute("PRAGMA cache_size").fetchone()[0])
+                page_size = int(connection.execute("PRAGMA page_size").fetchone()[0])
             except (sqlite3.Error, ValueError, TypeError):
                 return None
-            if schema_version != 0 or auto_vacuum != 0 or cache_size not in (0, _DEFAULT_CACHE_SIZE):
+            # A nondefault page size is explicit configuration too (a plain
+            # sqlite3 file uses the build default).
+            if (
+                schema_version != 0
+                or auto_vacuum != 0
+                or cache_size not in (0, _DEFAULT_CACHE_SIZE)
+                or page_size != _DEFAULT_PAGE_SIZE
+            ):
                 return None
             return "empty"
         # table_xinfo adds hidden rows (generated columns) that table_info omits.
@@ -1506,6 +1524,8 @@ class CodexRolloutCache:
         self._page_size_before: int = 0
         # The version found before a migration, so a refusal can put it back.
         self._version_before_migration: int | None = None
+        # A pre-existing journal's bytes and mode, restored on a refusal.
+        self._journal_before: tuple[bytes, int] | None = None
         # Held only while setup mutates files; see _acquire_init_lock.
         self._init_lock: int | None = None
         self.path: Path | None = None
@@ -1668,6 +1688,12 @@ class CodexRolloutCache:
             # refusal must restore what was there before that.
             if self._modes_before is None:
                 self._modes_before = _current_modes(self.path)
+                # A pre-existing journal (a cleared PERSIST one can sit beside a
+                # clean cache) is deleted by any journal-mode switch, or by the
+                # guard's close, even when everything else succeeds, so its
+                # bytes are kept here (before the guard) to put it back on a
+                # refusal. Only a small journal is read, never a huge one.
+                self._journal_before = self._snapshot_journal()
             guard: sqlite3.Connection | None = None
             if exists:
                 before = {entry[0]: entry for entry in signature_at_preflight}
@@ -2341,11 +2367,16 @@ class CodexRolloutCache:
         resumable), but a refused open must not leave the database marked as
         fully migrated: the previous version mark is what the next open
         expects to find, and the migration is idempotent.
+
+        The caller rolls back first: a pending failed prune must never be
+        committed by the version restore.
         """
         version = self._version_before_migration
         if version is None or version >= CACHE_SCHEMA_VERSION:
             return
         try:
+            if connection.in_transaction:
+                connection.rollback()
             if int(connection.execute("PRAGMA user_version").fetchone()[0]) != CACHE_SCHEMA_VERSION:
                 return
             connection.execute(f"PRAGMA user_version = {version}")
@@ -2369,6 +2400,48 @@ class CodexRolloutCache:
             except sqlite3.Error:
                 pass
 
+    def _snapshot_journal(self) -> tuple[bytes, int] | None:
+        """The bytes and mode of a pre-existing small journal, or None.
+
+        Only a journal small enough to be a cleared PERSIST header is kept: a
+        real hot journal is preserved by refusing before any journal-mode
+        change, and copying a large one would defeat the bounded budget.
+        """
+        assert self.path is not None
+        path = str(self.path) + "-journal"
+        try:
+            info = os.lstat(path)
+        except OSError:
+            return None
+        if not stat_module.S_ISREG(info.st_mode) or info.st_size > 64 * 1024:
+            return None
+        try:
+            with open(path, "rb") as handle:
+                return handle.read(64 * 1024), stat_module.S_IMODE(info.st_mode)
+        except OSError:
+            return None
+
+    def _restore_journal(self) -> None:
+        """Put a pre-existing journal back if the setup removed it."""
+        snapshot = self._journal_before
+        if snapshot is None or self.path is None:
+            return
+        data, mode = snapshot
+        path = str(self.path) + "-journal"
+        try:
+            if os.lstat(path):
+                return
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return
+        try:
+            with open(path, "xb") as handle:
+                handle.write(data)
+            os.chmod(path, mode, follow_symlinks=False)
+        except (OSError, NotImplementedError):
+            pass
+
     def _unwind(self, mode_before, modes_before) -> None:
         """Undo what this initialization changed after ownership was settled.
 
@@ -2380,18 +2453,26 @@ class CodexRolloutCache:
         mode the file did not have.
         """
         connection = self._connection
-        if connection is not None:
-            self._restore_version_if_migrated(connection)
         if connection is not None and mode_before is not None and mode_before != "wal":
             try:
                 # A failed prune can leave a transaction open; the journal mode
                 # cannot change inside one, so roll back first (it is this
                 # attempt's own uncommitted work, never another instance's).
+                # This must happen BEFORE the version restore: committing there
+                # would durably keep a prune whose own commit failed.
                 if connection.in_transaction:
                     connection.rollback()
                 connection.execute("PRAGMA journal_mode = DELETE")
             except sqlite3.Error:
                 pass
+        if connection is not None:
+            self._restore_version_if_migrated(connection)
+        # Every SQLite handle is closed before any file is touched: truncating
+        # a -shm SQLite still has mapped raises SIGBUS (the mapping outlives
+        # the file size), so the handles go first, and this is the last SQLite
+        # work in the unwind.
+        self._disable()
+        self._restore_journal()
         if not modes_before or self.path is None:
             return
         for suffix, mode, identity in modes_before:
@@ -2403,14 +2484,15 @@ class CodexRolloutCache:
             if (info.st_dev, info.st_ino) != identity[:2]:
                 # Replaced by another instance: its state is not ours to undo.
                 continue
-            if suffix == "-shm" and identity[2] == 0 and info.st_size != 0:
-                # A guard probe grew an existing empty wal-index in place. It
-                # was empty before, so truncating restores exactly the prior
-                # state (a mode restore alone would leave an orphaned -shm
-                # that makes every later open refuse).
+            if suffix == "-shm" and identity[2] < info.st_size and identity[2] < _WAL_INDEX_MIN_BYTES:
+                # A guard probe grew an existing wal-index in place (from empty,
+                # or from a smaller partial file). The recorded size is the
+                # exact prior state, so truncating restores it (a mode restore
+                # alone would leave a larger -shm that can make later opens
+                # refuse).
                 try:
                     with open(path, "r+b") as handle:
-                        handle.truncate(0)
+                        handle.truncate(identity[2])
                 except OSError:
                     pass
                 try:

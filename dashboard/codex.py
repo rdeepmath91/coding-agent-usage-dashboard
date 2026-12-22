@@ -560,15 +560,20 @@ def codex_records(
     # The state database and its SQLite sidecars are sources too: a cache sidecar
     # aliasing them would corrupt the database the dashboard reads. SQLite
     # resolves the main filename before appending sidecar suffixes, so reserve the
-    # real filename, not the symlink the user configured.
-    state_path = os.path.realpath(config.CODEX_STATE_PATH)
+    # real filename, not the symlink the user configured. A path that cannot be
+    # resolved (an I/O error, a removed working directory) only disables
+    # caching: the fetched rows are still parsed below.
+    try:
+        state_path = os.path.realpath(config.CODEX_STATE_PATH)
+    except (OSError, ValueError):
+        state_path = None
     reserved = (
         all_rollout_paths
         + [row["rollout_path"] for row in rows if row["rollout_path"]]
-        + [state_path]
-        + [f"{state_path}{suffix}" for suffix in ("-wal", "-shm", "-journal")]
+        + ([state_path] if state_path else [])
+        + ([f"{state_path}{suffix}" for suffix in ("-wal", "-shm", "-journal")] if state_path else [])
     )
-    cache_path = config.CODEX_ROLLOUT_CACHE_PATH if reserve_all else None
+    cache_path = config.CODEX_ROLLOUT_CACHE_PATH if reserve_all and state_path else None
     with CodexRolloutCache(cache_path, reserved_paths=reserved) as rollout_cache:
         for row in rows:
             events = _iter_codex_usage_events(row["rollout_path"], cache=rollout_cache)
