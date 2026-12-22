@@ -3147,13 +3147,18 @@ class DashboardApiTests(unittest.TestCase):
         finally:
             reopened.close()
         self.assertEqual(journal.read_bytes(), retained)
-        # Zero padding behind the header is still accepted as this cache's own.
+        # Any journal at all (even fully zeroed) makes this open skip caching:
+        # a WAL switch or a guard close can delete it, and it is never opened
+        # in the parent to snapshot it (that would release this process's locks
+        # on it). Skipping loses nothing, and SQLite recovers a hot journal on
+        # the next real open.
         journal.write_bytes(bytes(2048))
         accepted = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
         try:
-            self.assertIsNotNone(accepted._connection)
+            self.assertIsNone(accepted._connection)
         finally:
             accepted.close()
+        self.assertEqual(journal.read_bytes(), bytes(2048))
         # Unrelated text behind a zero prefix is refused and left untouched.
         journal.write_bytes(bytes(200) + b"unrelated document")
         refused = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)

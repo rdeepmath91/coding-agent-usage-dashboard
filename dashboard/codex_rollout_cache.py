@@ -116,9 +116,6 @@ _MAX_MKDIR_DEPTH = 64
 # The smallest possible wal-index header+page: anything below was not a usable
 # wal-index, so a guard-grown file of that size can be truncated back exactly.
 _WAL_INDEX_MIN_BYTES = 32768
-# A pre-existing cleared journal is snapshotted only up to this size; a larger
-# one is left untouched (the open is refused rather than losing it).
-_JOURNAL_SNAPSHOT_LIMIT = 1024 * 1024
 # How long an opener waits for another process's cache initialization before
 # giving up and parsing without the cache. The whole Codex load has a 2 s
 # worker budget by default, so this must stay a small fraction of it: waiting
@@ -301,6 +298,10 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
         # Unreadable is not the same as not ours: say so instead of letting a
         # transient failure look like a verdict.
         raise
+    if not head and size:
+        # A nonempty file that reads as empty cannot be judged: a short or failed
+        # read must not become ownership evidence.
+        raise OSError(5, "short read")
     if _page_size_of(head):
         # A complete database where a sidecar should be: not ours.
         return False
@@ -808,8 +809,16 @@ def _classify_copy(source: str, scratch: str) -> int:
     # its identity: a main file that is definitively foreign or from a future
     # version stays foreign/future, whatever a cache-shaped WAL beside it says
     # (accepting its WAL view would rewrite the main file and delete the WAL).
-    if immutable not in (1, _CHILD_INDETERMINATE_EXIT):
+    # An indeterminate immutable read is not ownership either: without
+    # affirmative evidence the WAL view must never replace the main file, so
+    # only immutable == 1 continues past here.
+    if immutable != 1:
         return immutable
+    if pending_journal:
+        # A real hot journal (not the owned cleared one handled above): the
+        # read-only view cannot roll it back, so hand it to the parent's
+        # verified-recovery path instead of trusting a WAL view over it.
+        return _CHILD_RECOVERY_EXIT
     # The immutable read ignores the WAL, so it cannot see whether the combined
     # image is intact: a WAL can overwrite an index page while the schema still
     # classifies as ours. Check the combined image on a private copy.
@@ -939,22 +948,30 @@ def _wal_names_future_or_foreign(database: str) -> bool:
             shutil.rmtree(scratch, ignore_errors=True)
 
 
-def _headerless_main(source: str) -> bool:
-    """Whether a nonempty main file lacks an SQLite header.
+def _headerless_main(source: str) -> bool | None:
+    """Whether a nonempty main file lacks an SQLite header; None if unknowable.
 
     Only a real header can be an empty database that is ours: SQLite reports
-    a headerless file (even one byte) as empty and would then overwrite it.
-    An unreadable file is not judged here (that is an I/O error, refused
-    elsewhere), so only positive evidence of a headerless file returns True.
+    a headerless file (even one byte) as empty and would then overwrite it. An
+    unreadable file returns None: a read failure must never look like a valid
+    header.
     """
     try:
         info = os.lstat(source)
-        if not stat_module.S_ISREG(info.st_mode) or info.st_size == 0:
-            return False
-        with open(source, "rb") as handle:
-            return handle.read(16) != b"SQLite format 3\x00"
-    except OSError:
+    except FileNotFoundError:
         return False
+    except OSError:
+        return None
+    if not stat_module.S_ISREG(info.st_mode) or info.st_size == 0:
+        return False
+    try:
+        with open(source, "rb") as handle:
+            head = handle.read(16)
+    except OSError:
+        return None
+    if not head:
+        return None
+    return head != b"SQLite format 3\x00"
 
 
 def _preflight_child_main(source: str) -> int:
@@ -969,7 +986,10 @@ def _preflight_child_main(source: str) -> int:
         # Every file open happens in this child, never in the parent that may
         # hold SQLite locks (closing any descriptor releases this process's
         # POSIX locks on that file), so the header check lives here too.
-        if _headerless_main(source):
+        headerless = _headerless_main(source)
+        if headerless is None:
+            return _CHILD_INDETERMINATE_EXIT
+        if headerless:
             return 1
         result = _classify_copy(source, scratch)
     except (OSError, sqlite3.Error, ValueError):
@@ -1550,6 +1570,9 @@ def _aliases(candidate: Path, reservation: tuple[set[str], set[tuple[int, int]],
         stat = os.stat(candidate)
     except FileNotFoundError:
         return False
+    except RecursionError:
+        # A symlink chain too deep to resolve: refuse caching, never the source.
+        return True
     except (OSError, ValueError):
         return True
     return (stat.st_dev, stat.st_ino) in identities
@@ -1584,8 +1607,6 @@ class CodexRolloutCache:
         self._page_size_before: int = 0
         # The version found before a migration, so a refusal can put it back.
         self._version_before_migration: int | None = None
-        # A pre-existing journal's bytes and mode, restored on a refusal.
-        self._journal_before: tuple[bytes, int] | None = None
         # Held only while setup mutates files; see _acquire_init_lock.
         self._init_lock: int | None = None
         self.path: Path | None = None
@@ -1604,6 +1625,11 @@ class CodexRolloutCache:
             # expanduser leaves "~user" unchanged when the user is unknown; a
             # literal relative directory would silently become a bogus cache.
             if expanded.startswith("~"):
+                return
+            # A "file:..." path is a SQLite URI on builds with USE_URI: SQLite
+            # would open a different filename than the one checked and
+            # reserved here. Only a plain filesystem path is accepted.
+            if expanded.startswith("file:"):
                 return
             self.path = Path(expanded)
             if self.path.is_symlink():
@@ -1751,15 +1777,11 @@ class CodexRolloutCache:
             # refusal must restore what was there before that.
             if self._modes_before is None:
                 self._modes_before = _current_modes(self.path)
-                # A pre-existing journal (a cleared PERSIST one can sit beside a
-                # clean cache) is deleted by any journal-mode switch, or by the
-                # guard's close, even when everything else succeeds, so its
-                # bytes are kept here (before the guard) to put it back on a
-                # refusal. Only a small journal is read, never a huge one.
-                self._journal_before = self._snapshot_journal()
                 if self._journal_needs_preserving():
-                    # A cleared journal we could not snapshot would be deleted
-                    # by the setup below: skip caching instead of losing it.
+                    # An existing journal (a cleared PERSIST one, a hot one) is
+                    # never opened in this process: doing so would release this
+                    # process's locks on it, and the setup below could delete a
+                    # cleared one. Skip caching instead, which loses nothing.
                     self.path = None
                     return
             guard: sqlite3.Connection | None = None
@@ -2476,81 +2498,26 @@ class CodexRolloutCache:
             except sqlite3.Error:
                 pass
 
-    def _snapshot_journal(self) -> tuple[bytes, int] | None:
-        """The bytes and mode of a pre-existing cleared journal, or None.
+    def _journal_needs_preserving(self) -> bool:
+        """Whether a journal exists that this open could delete unpreserved.
 
-        Only a cleared (all-zero header) journal is kept: SQLite ignores it,
-        but a journal-mode switch or a guard close deletes it, so a refusal
-        should put it back. A real hot journal is never reinstalled: SQLite
-        recovers it, and restoring it afterwards would invalidate the
-        recovered database.
-
-        None means either "no journal" or "a journal that could not be read":
-        the caller tells those apart with _journal_needs_preserving, which
-        refuses the open when a journal exists that this snapshot cannot
-        preserve.
+        Deliberately never opens the journal: opening and closing any descriptor
+        releases this process's POSIX locks on that inode, even if the database
+        is refused afterwards. So nothing is snapshotted or judged in the
+        parent: any existing journal (a cleared one can be deleted by a
+        journal-mode switch or a guard close) makes the open skip caching,
+        which is always safe. A hot journal is not lost that way either:
+        SQLite recovers it on the next real open.
         """
         assert self.path is not None
-        path = str(self.path) + "-journal"
         try:
-            info = os.lstat(path)
-            if not stat_module.S_ISREG(info.st_mode) or info.st_size > _JOURNAL_SNAPSHOT_LIMIT:
-                return None
-            with open(path, "rb") as handle:
-                data = handle.read(_JOURNAL_SNAPSHOT_LIMIT + 1)
-        except OSError:
-            return None
-        if len(data) != info.st_size or data != b"\x00" * len(data):
-            return None
-        # An empty journal is recorded as empty so a refusal can recreate it.
-        return data, stat_module.S_IMODE(info.st_mode)
-
-    def _journal_needs_preserving(self) -> bool:
-        """Whether a cleared journal exists that the snapshot could not keep."""
-        assert self.path is not None
-        if self._journal_before is not None:
-            return False
-        path = str(self.path) + "-journal"
-        try:
-            info = os.lstat(path)
+            os.lstat(str(self.path) + "-journal")
         except FileNotFoundError:
             return False
         except OSError:
             # Unreadable is not absent: do not touch a file we cannot see.
             return True
-        if info.st_size == 0:
-            # An empty journal is still a file SQLite deletes: only a
-            # successful snapshot (of zero bytes) proves it can be restored.
-            return self._journal_before is None
-        try:
-            with open(path, "rb") as handle:
-                head = handle.read(1)
-        except OSError:
-            return True
-        # A non-all-zero journal is hot: SQLite recovers it rather than
-        # deleting it, so only a cleared one needs our snapshot.
-        return head == b"\x00"
-
-    def _restore_journal(self) -> None:
-        """Put a pre-existing journal back if the setup removed it."""
-        snapshot = self._journal_before
-        if snapshot is None or self.path is None:
-            return
-        data, mode = snapshot
-        path = str(self.path) + "-journal"
-        try:
-            if os.lstat(path):
-                return
-        except FileNotFoundError:
-            pass
-        except OSError:
-            return
-        try:
-            with open(path, "xb") as handle:
-                handle.write(data)
-            os.chmod(path, mode, follow_symlinks=False)
-        except (OSError, NotImplementedError):
-            pass
+        return True
 
     def _unwind(self, mode_before, modes_before) -> None:
         """Undo what this initialization changed after ownership was settled.
@@ -2582,7 +2549,6 @@ class CodexRolloutCache:
         # the file size), so the handles go first, and this is the last SQLite
         # work in the unwind.
         self._disable()
-        self._restore_journal()
         if not modes_before or self.path is None:
             return
         for suffix, mode, identity in modes_before:

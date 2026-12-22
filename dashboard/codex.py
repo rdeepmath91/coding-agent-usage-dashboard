@@ -568,6 +568,7 @@ def codex_records(
     # would overwrite it. Each is resolved the same way SQLite resolves it
     # before appending a sidecar suffix.
     source_paths = []
+    all_sources_resolved = True
     for configured in (
         config.CODEX_STATE_PATH,
         config.DB_PATH,
@@ -576,7 +577,10 @@ def codex_records(
     ):
         try:
             resolved = os.path.realpath(configured)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
+            # A source whose identity is unknown might be aliased: caching is
+            # skipped for this load rather than risking its sidecars.
+            all_sources_resolved = False
             continue
         source_paths.append(resolved)
         source_paths.extend(f"{resolved}{suffix}" for suffix in ("-wal", "-shm", "-journal"))
@@ -585,7 +589,7 @@ def codex_records(
         + [row["rollout_path"] for row in rows if row["rollout_path"]]
         + source_paths
     )
-    cache_path = config.CODEX_ROLLOUT_CACHE_PATH if reserve_all else None
+    cache_path = config.CODEX_ROLLOUT_CACHE_PATH if reserve_all and all_sources_resolved else None
     with CodexRolloutCache(cache_path, reserved_paths=reserved) as rollout_cache:
         for row in rows:
             events = _iter_codex_usage_events(row["rollout_path"], cache=rollout_cache)
