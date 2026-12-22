@@ -614,6 +614,37 @@ def _readonly_classify(source: str, immutable: bool) -> tuple[int, bool]:
         connection.close()
 
 
+def _readonly_classify_copy_in(source: str, scratch: str) -> tuple[int, bool]:
+    """_readonly_classify(immutable=False) against a private copy of source.
+
+    A read-only SQLite open of the original can still chmod a zero-length
+    -wal to match the database's mode, and a -shm is created and later
+    deleted. Copying the main file and its sidecars first means the probe
+    can only ever touch files that are already ours.
+    """
+    copy = Path(scratch, "probe.sqlite3")
+    budget = _RECOVERY_COPY_LIMIT_BYTES
+    copied = _bounded_copy(Path(source), copy, budget)
+    if copied is None:
+        return _CHILD_INDETERMINATE_EXIT, False
+    budget -= copied
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = source + suffix
+        try:
+            os.lstat(sidecar)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return _CHILD_INDETERMINATE_EXIT, False
+        if os.path.islink(sidecar) or not os.path.isfile(sidecar):
+            return _CHILD_INDETERMINATE_EXIT, False
+        written = _bounded_copy(Path(sidecar), Path(str(copy) + suffix), budget)
+        if written is None:
+            return _CHILD_INDETERMINATE_EXIT, False
+        budget -= written
+    return _readonly_classify(str(copy), immutable=False)
+
+
 def _classify_copy(source: str, scratch: str) -> int:
     """Classify source using SQLite itself, in this (child) process.
 
@@ -677,8 +708,11 @@ def _classify_copy(source: str, scratch: str) -> int:
         # Nothing pending: the immutable view was the whole truth.
         return immutable
     # A pending WAL or journal needs the normal read-only view, which sees
-    # committed WAL content (but never recovers anything).
-    live, needs_recovery = _readonly_classify(source, immutable=False)
+    # committed WAL content (but never recovers anything). It runs on a
+    # private copy: even a read-only SQLite open chmods a zero-length -wal to
+    # match the database (measured), and a refusal must leave the original
+    # exactly as it was.
+    live, needs_recovery = _readonly_classify_copy_in(source, scratch)
     if live == 1:
         return live
     if needs_recovery:
