@@ -371,18 +371,19 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
     page_size = _page_size_of(_main_header(database))
     if not _shm_header_ok(Path(sidecar), head, size, page_size):
         return False
-    # A wal-index beside no WAL is evidence against ownership: SQLite only
-    # keeps one while a WAL exists (it deletes both together on the last
+    # A wal-index beside no WAL at all is evidence against ownership: SQLite
+    # keeps one only while a WAL exists (it deletes both together on the last
     # close), so a non-empty -shm with no -wal was left by something else, and
-    # accepting it would let SQLite delete it. Reject-only: a matching page
-    # size proves nothing, and an empty -shm holder is still accepted above.
+    # accepting it would let SQLite delete it. An existing but empty -wal is
+    # different: SQLite itself leaves that pair behind after an interrupted
+    # WAL setup, so it counts as present. Reject-only: a matching page size
+    # proves nothing.
     try:
-        wal_size = os.lstat(str(database) + "-wal").st_size
+        os.lstat(str(database) + "-wal")
     except FileNotFoundError:
-        wal_size = 0
+        if size:
+            return False
     except OSError:
-        return False
-    if wal_size == 0 and size:
         return False
     return True
 
@@ -823,6 +824,14 @@ def _recover_copy_in(source: str, scratch: str, signature: tuple) -> bool | None
         except sqlite3.Error:
             return None
         if not integrity or str(integrity[0]) != "ok":
+            return None
+        # A journal cannot change the page size of the database it belongs
+        # to (only a complete, committed VACUUM can, and that leaves no hot
+        # journal): a recovered copy with a different page size came from
+        # another database, whatever its schema looks like afterwards.
+        copy_page_size = int.from_bytes(_main_header(copy)[16:18], "big") if len(_main_header(copy)) >= 100 else 0
+        source_page_size = _page_size_of(_main_header(Path(source)))
+        if copy_page_size and source_page_size and copy_page_size != source_page_size:
             return None
         # The recovered copy must itself be our cache (current, or legacy from
         # an interrupted migration): recovering a future or foreign database
@@ -1321,20 +1330,7 @@ class CodexRolloutCache:
                         self.path = None
                         return
             if not exists:
-                # Pre-existing sidecars next to a missing main file belong to
-                # something else: opening SQLite here would overwrite or delete
-                # them (a -wal is recovered into the new database, -journal and
-                # -shm are removed).
-                for suffix in ("-wal", "-shm", "-journal"):
-                    try:
-                        # lstat, not lexists: a stat error is not absence.
-                        os.lstat(str(self.path) + suffix)
-                    except FileNotFoundError:
-                        continue
-                    except OSError:
-                        self.path = None
-                        return
-                    self.path = None
+                if not self._creation_is_safe():
                     return
             if exists:
                 try:
@@ -1405,6 +1401,10 @@ class CodexRolloutCache:
             if exists and not signature_at_preflight:
                 # It appeared while we waited: no preflight verdict covers it.
                 self.path = None
+                return
+            if not exists and not self._creation_is_safe():
+                # Sidecars can appear during the wait too: re-decide the
+                # missing-main case under the lock before creating anything.
                 return
             # A commit between preflight and the live open could still turn an
             # accepted database into a future-version one, and a live open would
@@ -1493,6 +1493,9 @@ class CodexRolloutCache:
                     if guard_version > CACHE_SCHEMA_VERSION or not paired:
                         guard.close()
                         guard = None
+                        # The probe above can chmod an empty WAL and leave a
+                        # -shm behind; a refusal restores what it captured.
+                        self._unwind(None, self._modes_before)
                         self.path = None
                         return
                 except (sqlite3.Error, ValueError) as error:
@@ -2087,6 +2090,28 @@ class CodexRolloutCache:
             except OSError:
                 pass
 
+    def _creation_is_safe(self) -> bool:
+        """Whether creating the cache beside no main file is safe.
+
+        Pre-existing sidecars next to a missing main file belong to something
+        else: opening SQLite here would overwrite or delete them (a -wal is
+        recovered into the new database, -journal and -shm are removed). Sets
+        path to None when it is not safe.
+        """
+        assert self.path is not None
+        for suffix in ("-wal", "-shm", "-journal"):
+            try:
+                # lstat, not lexists: a stat error is not absence.
+                os.lstat(str(self.path) + suffix)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                self.path = None
+                return False
+            self.path = None
+            return False
+        return True
+
     def _acquire_init_lock(self, path: Path) -> int | None:
         """A short, bounded exclusive lock serializing cache initialization.
 
@@ -2223,23 +2248,24 @@ class CodexRolloutCache:
         except sqlite3.Error:
             return None
 
-    def _sync_counts(self, data_version: int | None) -> None:
+    def _sync_counts(self, data_version: int | None) -> bool:
         """Re-read authoritative counts only when another connection wrote.
 
         PRAGMA data_version changes when a different connection commits, not for
         this connection's own writes (which are tracked incrementally), so a
         cold fill no longer aggregates the whole table on every admission.
+        Returns False when the counts could not be established.
         """
         if data_version is None:
-            return
+            return True
         if data_version == self._data_version_seen:
-            return
+            return True
         counts = self._counts()
         if counts is None:
-            self._disable()
-            return
+            return False
         self._entry_count, self._event_bytes = counts
         self._data_version_seen = data_version
+        return True
 
     def _prune_if_needed(self, *, force: bool = False) -> bool:
         """Prune to the caps; False means the connection was disabled."""
@@ -2253,7 +2279,15 @@ class CodexRolloutCache:
             return self._connection is not None
         # Another instance's committed writes are visible through data_version.
         version_before = self._data_version()
-        self._sync_counts(version_before)
+        if version_before is None:
+            # Without it the counters cannot be proven fresh, so a forced prune
+            # must not commit against them (the caller keeps the connection and
+            # falls back to a plain commit of its own tracked writes).
+            return False
+        if not self._sync_counts(version_before):
+            # A failed recount is a failed prune, not a disabled connection:
+            # the caller unwinds the journal mode and permissions.
+            return False
         if self._connection is None:
             return False
         if self._entry_count <= MAX_CACHE_ENTRIES and self._event_bytes <= MAX_CACHE_BYTES:
