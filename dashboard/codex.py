@@ -26,6 +26,10 @@ from .token_metrics import effective_token_total
 # result freshness, independent of how long parsed cache entries stay revalidatable.
 ROLLOUT_FRESHNESS_SECONDS = 300
 
+# Dangling symlink chains are followed this many hops at most when reserving a
+# missing source's real spelling; beyond that the chain is not worth resolving.
+_MAX_SYMLINK_HOPS = 16
+
 
 def _safe_int(value, default: int | None = 0) -> int | None:
     if value is None:
@@ -476,6 +480,7 @@ def _missing_source_spellings(configured: str) -> list[str]:
     """
     lexical = os.path.abspath(configured)
     prefix, tail = configured, []
+    hops = 0
     while prefix:
         try:
             resolved = os.path.realpath(prefix, strict=True)
@@ -484,21 +489,21 @@ def _missing_source_spellings(configured: str) -> list[str]:
             if not name or head == prefix:
                 break
             if os.path.islink(prefix):
-                # A dangling symlink: SQLite resolves it before opening, so its
-                # target (with the remaining tail) is the real spelling.
+                # A dangling symlink: SQLite resolves the whole chain before
+                # opening, so follow it (bounded) and keep the remaining tail.
+                hops += 1
+                if hops > _MAX_SYMLINK_HOPS:
+                    return [os.path.normpath(lexical)]
                 target = os.readlink(prefix)
                 if not os.path.isabs(target):
                     target = os.path.join(head, target)
-                tail = [*tail[len(name):]] if tail[:1] == [name] else tail
-                return [
-                    os.path.normpath(os.path.join(target, *tail)),
-                    os.path.normpath(os.path.join(lexical)),
-                ]
+                prefix = os.path.normpath(target)
+                continue
             tail.insert(0, name)
             prefix = head
             continue
-        return [os.path.join(resolved, *tail), lexical]
-    return [lexical]
+        return [os.path.join(resolved, *tail), os.path.normpath(lexical)]
+    return [os.path.normpath(lexical)]
 
 
 def codex_records(
@@ -586,7 +591,9 @@ def codex_records(
         # path must not degrade the selected rows.
         try:
             all_rollout_paths = _all_rollout_paths()
-        except (sqlite3.Error, UnicodeDecodeError, ValueError):
+        except (sqlite3.Error, UnicodeDecodeError, ValueError, MemoryError):
+            # A reservation query that cannot be materialized is not a reason
+            # to fail the source: skip caching instead.
             all_rollout_paths = []
             reserve_all = False
         else:

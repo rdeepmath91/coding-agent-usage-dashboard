@@ -257,9 +257,12 @@ def _shm_header_ok(path: Path, head: bytes, size: int, db_page_size: int = 0, wa
     # The wal-index header carries the WAL's salt at 32:40 (two big-endian
     # integers), copied from the WAL header's 16:24. A mismatch proves the
     # index belongs to a different WAL, whatever the page size says, so this
-    # runs before the zero-page-size shortcut below.
-    if wal_salt is not None and len(head) >= 40 and head[32:40] != b"\x00" * 8:
-        if head[32:40] != wal_salt:
+    # runs before the zero-page-size shortcut below. A truncated header is
+    # compared on whatever salt bytes it does have: contradictory evidence
+    # counts even when the file is short.
+    if wal_salt is not None and len(head) > 32:
+        present = head[32:40]
+        if present != b"\x00" * len(present) and not wal_salt.startswith(present):
             return False
     page_size = int.from_bytes(head[14:16], order)
     if page_size == 0:
@@ -289,6 +292,10 @@ def _wal_salt(database: Path) -> bytes | None:
         return None
     except OSError:
         return b""
+    if not header:
+        # A genuinely empty WAL (size zero) has no salt yet: SQLite initializes
+        # it on the next open, and its SHM is still this database's own.
+        return None
     if len(header) < 32:
         return b""
     salt = header[16:24]
@@ -1739,6 +1746,13 @@ class CodexRolloutCache:
                 # may hold an unrelated database, and any SQLite open would
                 # recover it into the empty file (or delete it). Treat it like a
                 # missing main file.
+                #
+                # An empty main file is also not provably ours when it sits
+                # beside an existing empty sidecar: SQLite would initialize
+                # that pair, so an unrelated database's zero-byte -journal
+                # (or a reader's live -wal) would be adopted and rewritten as
+                # this cache. Only a main file with no sidecars at all is
+                # treated as simply missing; an ambiguous pair is refused.
                 for suffix in ("-wal", "-shm", "-journal"):
                     sidecar = str(self.path) + suffix
                     try:
@@ -1748,7 +1762,9 @@ class CodexRolloutCache:
                     except OSError:
                         self.path = None
                         return
-                    if sidecar_size > 0:
+                    if suffix != "-wal" or sidecar_size > 0:
+                        # Any -shm/-journal, even empty, and any nonempty WAL:
+                        # this file's ownership cannot be shown.
                         self.path = None
                         return
             if not exists:
@@ -2714,8 +2730,8 @@ class CodexRolloutCache:
             )
         except OSError:
             return None
-        deadline = time.monotonic() + _INIT_LOCK_TIMEOUT_SECONDS
         try:
+            deadline = time.monotonic() + _INIT_LOCK_TIMEOUT_SECONDS
             while True:
                 try:
                     fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -3078,6 +3094,11 @@ class CodexRolloutCache:
                         events = json.loads(payload)
                     except (TypeError, ValueError, RecursionError):
                         self._delete(cache_key)
+                    except MemoryError:
+                        # A cache-only allocation failure: keep the row out of
+                        # the way and continue to the direct parse instead of
+                        # failing the whole source.
+                        self._delete(cache_key)
                     else:
                         if _is_cached_events(events):
                             return events
@@ -3113,10 +3134,20 @@ class CodexRolloutCache:
         except (TypeError, ValueError):
             self._delete(cache_key)
             return events
+        except MemoryError:
+            # Serializing a huge valid result is a cache-only cost: return the
+            # parsed events rather than failing the source.
+            self._delete(cache_key)
+            return events
         if len(events_json) > MAX_EVENT_CACHE_BYTES:
             self._delete(cache_key)
             return events
-        self._store(cache_key, signature, events_json)
+        try:
+            self._store(cache_key, signature, events_json)
+        except MemoryError:
+            # Storing is best-effort: a failed allocation there must not
+            # discard an already parsed result.
+            self._delete(cache_key)
         return events
 
     def close(self) -> None:
