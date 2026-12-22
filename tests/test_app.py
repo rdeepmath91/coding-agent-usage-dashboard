@@ -2074,7 +2074,13 @@ class DashboardApiTests(unittest.TestCase):
             return [{"timestamp_ms": value + 1, "total": {"raw_input_tokens": value, "output_tokens": None, "cache_read_tokens": None}, "delta": None, "response_id": None, "kind": "fixture"}]
 
         with mock.patch.object(dashboard_codex_rollout_cache, "MAX_CACHE_ENTRIES", 1):
-            cache = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
+            # A clock that stands still just after the open: the store below then
+            # deterministically takes the time-based prune branch (the flaky
+            # path), whatever the machine's real speed.
+            opened_at = time.monotonic()
+            current = [opened_at]
+            with mock.patch.object(dashboard_codex_rollout_cache.time, "monotonic", side_effect=lambda: current[0]):
+                cache = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
             try:
                 # Another instance committed a row this instance's counts never saw.
                 other = sqlite3.connect(cache_path)
@@ -2087,8 +2093,22 @@ class DashboardApiTests(unittest.TestCase):
                     other.commit()
                 finally:
                     other.close()
-                cache._store("own-entry", (0, 1, 0, 0, 0), '[{"a": 1}]')
-                self.assertGreater(cache._pending_writes, 0)
+                current[0] = opened_at + 1.0
+                with mock.patch.object(dashboard_codex_rollout_cache, "_PRUNE_TARGET_RATIO", 0.5), \
+                        mock.patch.object(dashboard_codex_rollout_cache.time, "monotonic", side_effect=lambda: current[0]):
+                    cache._store("own-entry", (0, 1, 0, 0, 0), '[{"a": 1}]')
+                # The concurrent row pushes the cache over the cap, so the store
+                # must prune it. That prune can commit this instance's write, which
+                # legitimately resets _pending_writes; the durable proof is that
+                # the fresh row survived and the concurrent one was evicted.
+                self.assertEqual(cache._pending_writes, 0)
+                conn = sqlite3.connect(cache_path)
+                try:
+                    paths = {row[0] for row in conn.execute("SELECT path FROM rollout_usage")}
+                finally:
+                    conn.close()
+                self.assertIn("own-entry", paths)
+                self.assertNotIn("other-instance", paths)
 
                 def killed_parser(_path):
                     raise KeyboardInterrupt

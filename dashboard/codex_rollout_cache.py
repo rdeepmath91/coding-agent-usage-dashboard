@@ -83,6 +83,10 @@ _TZ_SAMPLE_START = 1_600_000_000  # 2020-09-13T12:26:40Z
 _TZ_SAMPLE_STEP = 30 * 24 * 60 * 60
 _TZ_SAMPLE_COUNT = 36
 _PREFLIGHT_MEMO: dict[tuple, str] = {}
+# Sources whose image is larger than the copy budget, keyed by identity and
+# size: copying is skipped for them until the file changes, instead of being
+# retried on every open.
+_OVER_BUDGET_MEMO: dict[tuple, bool] = {}
 # Definitive negative hot-journal verdicts, keyed by file signature.
 _RECOVERY_MEMO: dict[tuple, bool] = {}
 _PREFLIGHT_PREFIX = "codex-cache-preflight-"
@@ -96,8 +100,15 @@ _CHILD_FUTURE_EXIT = 3
 _CHILD_RECOVERY_EXIT = 4
 # A child that could not decide (an I/O error, a lock): never memoized as foreign.
 _CHILD_INDETERMINATE_EXIT = 5
-# A hot-journal check copies the database; refuse anything implausibly large.
-_RECOVERY_COPY_LIMIT_BYTES = 256 * 1024 * 1024
+# A hot-journal or WAL check copies the database; refuse anything implausibly
+# large. It must exceed MAX_CACHE_BYTES (a cache at its own limit is valid), so
+# a cache is never permanently uncacheable just because it grew large.
+_RECOVERY_COPY_LIMIT_BYTES = MAX_CACHE_BYTES + 64 * 1024 * 1024
+# SQLite's compiled-in default cache size (sqlite3_open does not change it), so
+# a tableless file storing anything else was configured by someone else.
+_DEFAULT_CACHE_SIZE = -2000
+# Deeper than any real cache location; mkdir(parents=True) recurses per level.
+_MAX_MKDIR_DEPTH = 64
 # How long an opener waits for another process's cache initialization before
 # giving up and parsing without the cache. The whole Codex load has a 2 s
 # worker budget by default, so this must stay a small fraction of it: waiting
@@ -140,13 +151,15 @@ def _wal_checksum(data: bytes, magic: int) -> tuple[int, int]:
 _ZERO_SCAN_LIMIT_BYTES = 4 * 1024 * 1024
 
 
-def _current_modes(database: Path) -> tuple[tuple[str, int, tuple[int, int]], ...] | None:
-    """The current mode and identity of a cache and its sidecars.
+def _current_modes(database: Path) -> tuple[tuple[str, int, tuple[int, int, int]], ...] | None:
+    """The current mode, identity and size of a cache and its sidecars.
 
     The identity (device, inode) is kept so a later restore only touches a
     file that is still the one whose mode was recorded: after another cache
     instance has committed and chmodded it, the stale mode must not be put
-    back over its work.
+    back over its work. The size is kept for the empty -shm case: a guard
+    probe can grow an existing zero-length wal-index in place, and a refusal
+    must truncate it back or the next open refuses the orphaned file.
 
     None when a file exists but cannot be inspected: an incomplete snapshot
     must not be mistaken for absence, or a later cleanup would delete a
@@ -161,7 +174,7 @@ def _current_modes(database: Path) -> tuple[tuple[str, int, tuple[int, int]], ..
         except OSError:
             return None
         if stat_module.S_ISREG(info.st_mode):
-            modes.append((suffix, stat_module.S_IMODE(info.st_mode), (info.st_dev, info.st_ino)))
+            modes.append((suffix, stat_module.S_IMODE(info.st_mode), (info.st_dev, info.st_ino, info.st_size)))
     return tuple(modes)
 
 
@@ -536,7 +549,19 @@ def _bounded_copy(source: Path, destination: Path, budget: int) -> int | None:
 
     Streaming keeps a file that grows during the copy within the budget, and a
     zero-length read is only EOF once the whole source has been consumed.
+
+    A source larger than the budget is remembered (by identity and size) so a
+    valid but large cache is not copied, and rejected, on every single open:
+    the memo entry is dropped as soon as the file changes.
     """
+    key = None
+    try:
+        info = os.stat(source)
+        key = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+        if info.st_size > budget and _OVER_BUDGET_MEMO.get(key):
+            return None
+    except OSError:
+        key = None
     if budget <= 0:
         return None
     copied = 0
@@ -551,7 +576,13 @@ def _bounded_copy(source: Path, destination: Path, budget: int) -> int | None:
                 writer.write(chunk)
                 copied += len(chunk)
             # The budget is exhausted: a source larger than it is incomplete.
-            return copied if not reader.read(1) else None
+            if reader.read(1):
+                if key is not None:
+                    _OVER_BUDGET_MEMO[key] = True
+                    if len(_OVER_BUDGET_MEMO) > 1024:
+                        _OVER_BUDGET_MEMO.clear()
+                return None
+            return copied
     except OSError:
         return None
 
@@ -738,6 +769,7 @@ def _classify_copy(source: str, scratch: str) -> int:
             (empty_journal or zero_header or partial_zero)
             and _readonly_is_owned(source)
             and not _wal_names_future_or_foreign(source)
+            and _wal_is_intact(source)
         ):
             return immutable
     if immutable == 1 and not pending_journal and not _wal_is_pending(source):
@@ -755,6 +787,11 @@ def _classify_copy(source: str, scratch: str) -> int:
     # (accepting its WAL view would rewrite the main file and delete the WAL).
     if immutable not in (1, _CHILD_INDETERMINATE_EXIT):
         return immutable
+    # The immutable read ignores the WAL, so it cannot see whether the combined
+    # image is intact: a WAL can overwrite an index page while the schema still
+    # classifies as ours. Check the combined image on a private copy.
+    if not _wal_is_intact(source):
+        return 0
     # A pending WAL or journal needs the normal read-only view, which sees
     # committed WAL content (but never recovers anything). It runs on a
     # private copy: even a read-only SQLite open chmods a zero-length -wal to
@@ -814,6 +851,29 @@ def _copy_is_intact(scratch: str) -> bool:
         return False
     finally:
         connection.close()
+
+
+def _wal_is_intact(database: str) -> bool:
+    """Whether database plus its WAL (if any) is intact on a private copy.
+
+    Reject-only: True when there is no pending WAL, or when the combined image
+    passes integrity_check on a copy. A WAL with committed frames can replace
+    an index page, which a schema-only classification cannot see, so every path
+    that accepts a database while a WAL is pending must ask this first.
+    """
+    if not _wal_is_pending(database):
+        return True
+    scratch = None
+    try:
+        scratch = tempfile.mkdtemp(prefix="codex-wal-intact-")
+        if _readonly_classify_copy_in(database, scratch)[0] != 1:
+            return False
+        return _copy_is_intact(scratch)
+    except OSError:
+        return False
+    finally:
+        if scratch is not None:
+            shutil.rmtree(scratch, ignore_errors=True)
 
 
 def _wal_names_future_or_foreign(database: str) -> bool:
@@ -1287,15 +1347,20 @@ def _classify_schema(connection: sqlite3.Connection) -> str | None:
             # A database with no schema at all is only plausibly ours when it
             # carries no evidence of having been initialized by anything else:
             # no version, no schema changes, no auto_vacuum setting (a plain
-            # VACUUM of an unrelated file leaves all three behind).
+            # VACUUM of an unrelated file leaves all three behind), and a
+            # default cache size (a PRAGMA default_cache_size is stored in the
+            # header and survives with nothing else).
             if rows or version != 0:
                 return None
             try:
                 schema_version = int(connection.execute("PRAGMA schema_version").fetchone()[0])
                 auto_vacuum = int(connection.execute("PRAGMA auto_vacuum").fetchone()[0])
+                cache_size = int(connection.execute("PRAGMA cache_size").fetchone()[0])
             except (sqlite3.Error, ValueError, TypeError):
                 return None
-            return "empty" if schema_version == 0 and auto_vacuum == 0 else None
+            if schema_version != 0 or auto_vacuum != 0 or cache_size not in (0, _DEFAULT_CACHE_SIZE):
+                return None
+            return "empty"
         # table_xinfo adds hidden rows (generated columns) that table_info omits.
         columns = tuple(
             (row[1], str(row[2]).upper(), int(row[3]), row[4], int(row[5]))
@@ -1433,7 +1498,7 @@ class CodexRolloutCache:
         self._open_guard: sqlite3.Connection | None = None
         # Set once initialization starts tightening permissions, so a later
         # refusal can put them back instead of leaving the cache half-secured.
-        self._modes_before: tuple[tuple[str, int, tuple[int, int]], ...] | None = None
+        self._modes_before: tuple[tuple[str, int, tuple[int, int, int]], ...] | None = None
         # The page size, read once before any SQLite handle exists: _unwind
         # needs it to recognise a guard-created wal-index, and it must not
         # open the database afterwards (closing a descriptor would release
@@ -1553,8 +1618,15 @@ class CodexRolloutCache:
             # a directory where a reserved source sidecar should be (for example
             # <state>-journal/cache.db) would break access to that source.
             missing = self.path.parent
+            depth = 0
             while not missing.exists() and missing != missing.parent:
                 if _aliases(missing, reservation):
+                    self.path = None
+                    return
+                # Each missing level costs a recursive mkdir frame: an absurd
+                # override must skip caching, not raise RecursionError.
+                depth += 1
+                if depth > _MAX_MKDIR_DEPTH:
                     self.path = None
                     return
                 missing = missing.parent
@@ -2328,9 +2400,23 @@ class CodexRolloutCache:
                 info = os.lstat(path)
             except OSError:
                 continue
-            if (info.st_dev, info.st_ino) != identity:
+            if (info.st_dev, info.st_ino) != identity[:2]:
                 # Replaced by another instance: its state is not ours to undo.
                 continue
+            if suffix == "-shm" and identity[2] == 0 and info.st_size != 0:
+                # A guard probe grew an existing empty wal-index in place. It
+                # was empty before, so truncating restores exactly the prior
+                # state (a mode restore alone would leave an orphaned -shm
+                # that makes every later open refuse).
+                try:
+                    with open(path, "r+b") as handle:
+                        handle.truncate(0)
+                except OSError:
+                    pass
+                try:
+                    info = os.lstat(path)
+                except OSError:
+                    continue
             current = stat_module.S_IMODE(info.st_mode)
             if current == mode:
                 continue
@@ -2339,7 +2425,9 @@ class CodexRolloutCache:
                 # sidecar the guard probe widened/recreated: restore it.
                 try:
                     os.chmod(path, mode, follow_symlinks=False)
-                except OSError:
+                except (OSError, NotImplementedError):
+                    # A platform without no-follow chmod support: best effort,
+                    # never a mode the file did not have.
                     pass
         # A guard probe can also create sidecars that did not exist before.
         # The whole setup section holds the init lock, so an unrecorded one
