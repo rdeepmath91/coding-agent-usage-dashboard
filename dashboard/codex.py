@@ -463,6 +463,32 @@ def _sum_delta_fields(events: list[dict]) -> dict:
     }
 
 
+def _missing_source_spellings(configured: str) -> list[str]:
+    """Every plausible spelling of a source path that does not exist yet.
+
+    A missing path cannot be resolved, but its existing prefix can. The
+    resolved-prefix spelling is what SQLite would open ('link/../x' with link
+    -> real/sub is real/x), while the lexical abspath is what a naive reader
+    expects. Reserving both means neither interpretation can alias a source
+    sidecar. Raises like abspath (OSError, ValueError) when the path itself
+    cannot be made absolute.
+    """
+    lexical = os.path.abspath(configured)
+    prefix, tail = configured, []
+    while prefix:
+        try:
+            resolved = os.path.realpath(prefix, strict=True)
+        except FileNotFoundError:
+            head, name = os.path.split(prefix)
+            if not name or head == prefix:
+                break
+            tail.insert(0, name)
+            prefix = head
+            continue
+        return [os.path.join(resolved, *tail), lexical]
+    return [lexical]
+
+
 def codex_records(
     days: int | None = None,
     *,
@@ -580,24 +606,28 @@ def codex_records(
             # must be an error, not a silently echoed path (non-strict
             # realpath returns the input unchanged on an EIO, leaving the
             # real sidecars unreserved).
-            resolved = os.path.realpath(configured, strict=True)
+            spellings = [os.path.realpath(configured, strict=True)]
         except FileNotFoundError:
-            # A source that does not exist cannot be aliased: reserve its
-            # spelling anyway, and keep caching. abspath can itself fail (a
-            # removed working directory), and that failure must not escape
-            # the handler: an unidentifiable source disables caching instead.
+            # A missing source cannot be fully resolved, but its existing
+            # prefix can: 'link/../source.db' is NOT 'source.db' when link is
+            # a symlink, because '..' applies after resolution. Reserve both
+            # the resolved-prefix spelling and the lexical one, so neither
+            # interpretation can alias a source sidecar.
             try:
-                source_paths.append(os.path.abspath(configured))
-            except (OSError, ValueError):
+                spellings = _missing_source_spellings(configured)
+            except (OSError, ValueError, RecursionError):
+                # abspath or the prefix walk failed (a removed working
+                # directory): an unidentifiable source disables caching.
                 all_sources_resolved = False
-            continue
+                continue
         except (OSError, ValueError, RecursionError):
             # A source whose identity is unknown might be aliased: caching is
             # skipped for this load rather than risking its sidecars.
             all_sources_resolved = False
             continue
-        source_paths.append(resolved)
-        source_paths.extend(f"{resolved}{suffix}" for suffix in ("-wal", "-shm", "-journal"))
+        for spelling in dict.fromkeys(spellings):
+            source_paths.append(spelling)
+            source_paths.extend(f"{spelling}{suffix}" for suffix in ("-wal", "-shm", "-journal"))
     reserved = (
         all_rollout_paths
         + [row["rollout_path"] for row in rows if row["rollout_path"]]
