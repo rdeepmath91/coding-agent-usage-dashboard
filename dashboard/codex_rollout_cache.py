@@ -175,7 +175,7 @@ def _zero_padding(sidecar: Path, offset: int) -> bool:
         return False
 
 
-def _shm_header_ok(path: Path, head: bytes, size: int) -> bool:
+def _shm_header_ok(path: Path, head: bytes, size: int, db_page_size: int = 0) -> bool:
     """Whether a -shm file looks like a wal-index rather than an unrelated file.
 
     The wal-index header is iVersion, unused, iChange, unused, szPage, then
@@ -222,7 +222,11 @@ def _shm_header_ok(path: Path, head: bytes, size: int) -> bool:
         return True
     if page_size == 1:
         page_size = 65536
-    return 512 <= page_size <= 65536 and page_size % 512 == 0 and page_size & (page_size - 1) == 0
+    if not (512 <= page_size <= 65536 and page_size % 512 == 0 and page_size & (page_size - 1) == 0):
+        return False
+    # The wal-index names the page size of the database it belongs to: an
+    # unrelated -shm names a different one.
+    return db_page_size == 0 or page_size == db_page_size
 
 
 def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
@@ -317,8 +321,10 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
         page_size = int.from_bytes(head[24:28], "big")
         # PERSIST mode clears the header instead of deleting the file, and an
         # interrupted transaction can leave it partially written: the first
-        # three fields zero, the rest populated.
-        persist = head[:12] == b"\x00" * 12
+        # fields zero, the rest populated. The size field (the database's page
+        # count at the start of the transaction) must still be plausible for
+        # THIS database, which an unrelated journal's is not.
+        persist = head[:12] == b"\x00" * 12 and original_pages <= db_pages_of(database) + 1024
         if not magic and not persist:
             return False
         if (
@@ -345,8 +351,28 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
     # -shm: a wal-index. A fully built one is a whole number of 32 KiB blocks,
     # but a WAL setup that failed part-way can leave a smaller or partial file
     # behind, and a stale one must not make the cache permanently unreachable:
-    # a reader recreates it. Only its header must be structurally possible.
-    return _shm_header_ok(Path(sidecar), head, size)
+    # a reader recreates it. Its header must be structurally possible AND agree
+    # with this database's page size: an unrelated -shm names its own.
+    return _shm_header_ok(Path(sidecar), head, size, _page_size_of(_main_header(database)))
+
+
+def _main_header(database: Path) -> bytes:
+    """The first bytes of the main database, or empty when unreadable."""
+    try:
+        with open(database, "rb") as handle:
+            return handle.read(100)
+    except OSError:
+        return b""
+
+
+def db_pages_of(database: Path) -> int:
+    """How many pages the main database has (best effort for plausibility)."""
+    try:
+        size = os.lstat(database).st_size
+    except OSError:
+        return 0
+    page_size = _page_size_of(_main_header(database)) or 4096
+    return max(1, size // page_size)
 
 
 def _page_size_of(header: bytes) -> int:
@@ -1179,6 +1205,10 @@ class CodexRolloutCache:
         if not path:
             return
 
+        # Bound before the protected block: an early failure (a bad path, a
+        # failed connect) must fall back to uncached parsing, and the handler
+        # below reads this.
+        mode_before = None
         try:
             raw = os.fspath(path)
             expanded = os.path.expanduser(raw)
@@ -1349,6 +1379,12 @@ class CodexRolloutCache:
                 # initialization and closed before any later SQLite call, so
                 # nothing this process does can invalidate a later comparison.
                 try:
+                    # The modes are captured before the guard connects: a
+                    # read-only SQLite connection can itself change a
+                    # zero-length WAL's permissions to match the database, and
+                    # a later refusal must restore what was there before that.
+                    if self._modes_before is None:
+                        self._modes_before = _current_modes(self.path)
                     guard = sqlite3.connect(f"file:{quote(str(self.path))}?mode=ro", uri=True, timeout=0.1)
                     guard.execute("SELECT COUNT(*) FROM sqlite_schema").fetchone()
                     # The live view includes WAL content: a future version or a
@@ -1396,9 +1432,6 @@ class CodexRolloutCache:
                 raise
             self._connection = connection
             self._open_guard = guard
-            # Bound before any refusal path can reference it: an early error
-            # must fall back to uncached parsing, not disable the source.
-            mode_before = None
             connection.execute("PRAGMA busy_timeout=100")
             # Classify the live handle before chmod or any write: preflight saw a
             # copy, and another process may have changed the file since. The live
@@ -1517,7 +1550,9 @@ class CodexRolloutCache:
                 self._unwind(mode_before, self._modes_before)
                 self._disable()
                 return
-            self._prune_if_needed()
+            if not self._prune_if_needed():
+                self._unwind(mode_before, self._modes_before)
+                return
         except (OSError, sqlite3.Error, ValueError):
             self._unwind(mode_before, self._modes_before)
             self._disable()
@@ -2047,12 +2082,13 @@ class CodexRolloutCache:
         self._entry_count, self._event_bytes = counts
         self._data_version_seen = data_version
 
-    def _prune_if_needed(self, *, force: bool = False) -> None:
+    def _prune_if_needed(self, *, force: bool = False) -> bool:
+        """Prune to the caps; False means the connection was disabled."""
         connection = self._connection
         if connection is None:
-            return
+            return False
         if not force and self._entry_count <= MAX_CACHE_ENTRIES and self._event_bytes <= MAX_CACHE_BYTES:
-            return
+            return True
         # Another instance's committed writes are visible through data_version.
         version_before = self._data_version()
         self._sync_counts(version_before)
@@ -2060,7 +2096,7 @@ class CodexRolloutCache:
             return
         if self._entry_count <= MAX_CACHE_ENTRIES and self._event_bytes <= MAX_CACHE_BYTES:
             self._maybe_commit(force=force)
-            return
+            return True
         entry_target = max(1, int(MAX_CACHE_ENTRIES * _PRUNE_TARGET_RATIO))
         byte_target = max(1, int(MAX_CACHE_BYTES * _PRUNE_TARGET_RATIO))
         evicted: list[tuple[int]] = []
@@ -2103,6 +2139,8 @@ class CodexRolloutCache:
                 self._data_version_seen = version_before
         except sqlite3.Error:
             self._disable()
+            return False
+        return self._connection is not None
 
     def _store(self, path: str, signature: tuple[int, int, int, int, int], events_json: str) -> None:
         connection = self._connection
