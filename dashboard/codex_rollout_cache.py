@@ -98,6 +98,11 @@ _CHILD_RECOVERY_EXIT = 4
 _CHILD_INDETERMINATE_EXIT = 5
 # A hot-journal check copies the database; refuse anything implausibly large.
 _RECOVERY_COPY_LIMIT_BYTES = 256 * 1024 * 1024
+
+# Descriptors kept open on purpose by _main_header_without_locks: closing any
+# descriptor for a file releases this process's POSIX locks on it, so these are
+# never closed (one small read-only descriptor per inspected database).
+_HEADER_DESCRIPTORS: dict[str, int] = {}
 # How long an opener waits for another process's cache initialization before
 # giving up and parsing without the cache. The whole Codex load has a 2 s
 # worker budget by default, so this must stay a small fraction of it: waiting
@@ -286,7 +291,7 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
         # The WAL declares the page size of the database it belongs to: one
         # that disagrees belongs to a different database (and accepting it
         # would let SQLite delete it on close).
-        db_page_size = _page_size_of(_main_header(database))
+        db_page_size = _page_size_of(_main_header_without_locks(database))
         if db_page_size and page_size != db_page_size:
             return False
         # The format version is written as a real value; zero is not one SQLite
@@ -368,7 +373,7 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
     # behind, and a stale one must not make the cache permanently unreachable:
     # a reader recreates it. Its header must be structurally possible AND agree
     # with this database's page size: an unrelated -shm names its own.
-    page_size = _page_size_of(_main_header(database))
+    page_size = _page_size_of(_main_header_without_locks(database))
     if not _shm_header_ok(Path(sidecar), head, size, page_size):
         return False
     # A wal-index beside no WAL at all is evidence against ownership: SQLite
@@ -389,10 +394,50 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
 
 
 def _main_header(database: Path) -> bytes:
-    """The first bytes of the main database, or empty when unreadable."""
+    """The first bytes of the main database, or empty when unreadable.
+
+    Opens with O_NOATIME so reading a header never changes the file's ctime
+    (which would invalidate a signature comparison of it), and O_NOFOLLOW so a
+    symlink is refused rather than followed. O_NOATIME can fail with EPERM
+    when the file belongs to another user, so it falls back to a plain read.
+    """
+    for flags in (os.O_RDONLY | os.O_NOFOLLOW | os.O_NOATIME, os.O_RDONLY | os.O_NOFOLLOW):
+        try:
+            descriptor = os.open(database, flags)
+        except OSError:
+            continue
+        try:
+            return os.read(descriptor, 100)
+        except OSError:
+            return b""
+        finally:
+            os.close(descriptor)
+    return b""
+
+
+def _main_header_without_locks(database: Path) -> bytes:
+    """_main_header for a database this process may have a SQLite handle on.
+
+    Closing *any* descriptor for a file releases every POSIX fcntl lock this
+    process holds on it, including the ones a sqlite3 connection holds, so a
+    normal open/close can silently drop another connection's locks. Reading
+    through os.preadv keeps the descriptor open (it is deliberately leaked
+    once per path) and therefore releases nothing.
+    """
+    key = str(database)
+    descriptor = _HEADER_DESCRIPTORS.get(key)
+    if descriptor is None:
+        for flags in (os.O_RDONLY | os.O_NOFOLLOW | os.O_NOATIME, os.O_RDONLY | os.O_NOFOLLOW):
+            try:
+                descriptor = os.open(database, flags)
+                break
+            except OSError:
+                continue
+        else:
+            return b""
+        _HEADER_DESCRIPTORS[key] = descriptor
     try:
-        with open(database, "rb") as handle:
-            return handle.read(100)
+        return os.pread(descriptor, 100, 0)
     except OSError:
         return b""
 
@@ -818,6 +863,31 @@ def _recover_copy_in(source: str, scratch: str, signature: tuple) -> bool | None
     # files were replaced meanwhile, this verdict describes something else.
     if _signature(Path(source)) != signature:
         return None
+    # A journal cannot change the page size of the database it belongs to
+    # (only a complete, committed VACUUM can, and that leaves no hot journal):
+    # a recovered copy with a different page size came from another database.
+    # Both are checked on the copies, before any connection: opening the copy
+    # would roll the journal back and delete it, so afterwards there is
+    # nothing left to judge the journal by.
+    copy_page_size = _page_size_of(_main_header(copy))
+    source_page_size = _page_size_of(_main_header(Path(source)))
+    if copy_page_size and source_page_size and copy_page_size != source_page_size:
+        return None
+    # Same for the database size a finalized journal declares: it is the
+    # extent of the database that journal belongs to, so a copy whose declared
+    # extent differs from the source's is a foreign recovery however
+    # consistent it looks. (An unfinalized journal declares 0xffffffff,
+    # SQLite's "records to end of file" sentinel, which says nothing.)
+    journal = Path(str(copy) + "-journal")
+    try:
+        journal_head = journal.read_bytes()[:28] if journal.exists() else b""
+    except OSError:
+        return None
+    if len(journal_head) >= 20 and journal_head[:8] == _ROLLBACK_JOURNAL_MAGIC:
+        declared_pages = int.from_bytes(journal_head[16:20], "big")
+        source_pages = Path(source).stat().st_size // (source_page_size or 1)
+        if declared_pages not in (0, 0xFFFFFFFF) and declared_pages != source_pages:
+            return None
     connection = sqlite3.connect(copy, timeout=0.1)
     try:
         # A recovered copy must be internally consistent: a journal from
@@ -831,30 +901,6 @@ def _recover_copy_in(source: str, scratch: str, signature: tuple) -> bool | None
             return None
         if not integrity or str(integrity[0]) != "ok":
             return None
-        # A journal cannot change the page size of the database it belongs
-        # to (only a complete, committed VACUUM can, and that leaves no hot
-        # journal): a recovered copy with a different page size came from
-        # another database, whatever its schema looks like afterwards.
-        copy_page_size = _page_size_of(_main_header(copy))
-        source_page_size = _page_size_of(_main_header(Path(source)))
-        if copy_page_size and source_page_size and copy_page_size != source_page_size:
-            return None
-        # Same for the database size a finalized journal declares: it is the
-        # extent of the database that journal belongs to, so a copy whose
-        # declared extent differs from the source's is a foreign recovery
-        # however consistent it looks. (An unfinalized journal declares
-        # 0xffffffff, SQLite's "records to end of file" sentinel, which says
-        # nothing and is skipped.)
-        journal = Path(str(copy) + "-journal")
-        try:
-            journal_head = journal.read_bytes()[:28] if journal.exists() else b""
-        except OSError:
-            return None
-        if len(journal_head) >= 20 and journal_head[:8] == _ROLLBACK_JOURNAL_MAGIC:
-            declared_pages = int.from_bytes(journal_head[16:20], "big")
-            source_pages = Path(source).stat().st_size // (source_page_size or 1)
-            if declared_pages not in (0, 0xFFFFFFFF) and declared_pages != source_pages:
-                return None
         # The recovered copy must itself be our cache (current, or legacy from
         # an interrupted migration): recovering a future or foreign database
         # in the original would modify it.
@@ -1564,6 +1610,10 @@ class CodexRolloutCache:
                         # Without the guard reader the read-write close would
                         # checkpoint a refused database's WAL into it (and delete
                         # the WAL), so the open is refused instead of continued.
+                        # The failed probe may still have chmodded a WAL or left
+                        # a -shm: a refusal restores what was captured, exactly
+                        # as the ordinary schema-refusal path does.
+                        self._unwind(None, self._modes_before)
                         self.path = None
                         return
             try:
@@ -2142,7 +2192,7 @@ class CodexRolloutCache:
         # plain, unshared wal-index of this database's page size, and a -wal
         # only when it is empty (an interrupted setup can leave the pair).
         recorded = {suffix for suffix, _, _ in modes_before}
-        page_size = _page_size_of(_main_header(Path(str(self.path))))
+        page_size = _page_size_of(_main_header_without_locks(Path(str(self.path))))
         for suffix in ("-shm", "-wal"):
             if suffix in recorded:
                 continue
