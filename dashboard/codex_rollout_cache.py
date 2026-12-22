@@ -13,6 +13,11 @@ import subprocess
 import sys
 import tempfile
 import time
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None
 from pathlib import Path
 from typing import Callable, Iterable
 from urllib.parse import quote
@@ -93,6 +98,10 @@ _CHILD_RECOVERY_EXIT = 4
 _CHILD_INDETERMINATE_EXIT = 5
 # A hot-journal check copies the database; refuse anything implausibly large.
 _RECOVERY_COPY_LIMIT_BYTES = 256 * 1024 * 1024
+# How long an opener waits for another process's cache initialization before
+# giving up and parsing without the cache. Setup is milliseconds, so this is
+# generous; a stuck holder must not stall a dashboard request.
+_INIT_LOCK_TIMEOUT_SECONDS = 2.0
 # SQLite integers are signed 64-bit: an aggregate beyond this overflows.
 _SQLITE_INT_MAX = 2**63 - 1
 # SQLite extended result codes for "a hot journal must be rolled back first".
@@ -321,11 +330,12 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
         page_size = int.from_bytes(head[24:28], "big")
         # PERSIST mode clears the header instead of deleting the file, and an
         # interrupted transaction can leave it partially written: the first
-        # fields zero, the rest populated. The size field (the database's page
-        # count at the start of the transaction) must still be plausible for
-        # THIS database, which an unrelated journal's is not.
-        persist = head[:12] == b"\x00" * 12 and original_pages <= db_pages_of(database) + 1024
-        if not magic and not persist:
+        # fields zero, the rest populated. Nothing in that content can prove
+        # which database the journal belongs to, so it is not treated as ours
+        # on the strength of a plausible size: only a fully cleared header
+        # with a zero tail is accepted (see _zero_padding). An ambiguous
+        # journal is preserved and caching is skipped for that open.
+        if not magic:
             return False
         if (
             original_pages <= 0
@@ -344,9 +354,6 @@ def _sidecar_belongs_to(database: Path, suffix: str) -> bool:
             records = int.from_bytes(head[8:12], "big")
             if records != 0xFFFFFFFF and records and size < sector_size + records * (page_size + 8):
                 return False
-        if persist and size < max(sector_size, 512):
-            # An unsynced header must be a whole first sector.
-            return False
         return True
     # -shm: a wal-index. A fully built one is a whole number of 32 KiB blocks,
     # but a WAL setup that failed part-way can leave a smaller or partial file
@@ -363,16 +370,6 @@ def _main_header(database: Path) -> bytes:
             return handle.read(100)
     except OSError:
         return b""
-
-
-def db_pages_of(database: Path) -> int:
-    """How many pages the main database has (best effort for plausibility)."""
-    try:
-        size = os.lstat(database).st_size
-    except OSError:
-        return 0
-    page_size = _page_size_of(_main_header(database)) or 4096
-    return max(1, size // page_size)
 
 
 def _page_size_of(header: bytes) -> int:
@@ -1201,6 +1198,8 @@ class CodexRolloutCache:
         # Set once initialization starts tightening permissions, so a later
         # refusal can put them back instead of leaving the cache half-secured.
         self._modes_before: tuple[tuple[str, int, tuple[int, int]], ...] | None = None
+        # Held only while setup mutates files; see _acquire_init_lock.
+        self._init_lock: int | None = None
         self.path: Path | None = None
         if not path:
             return
@@ -1378,6 +1377,17 @@ class CodexRolloutCache:
                 # it is the live view used to classify. It is kept for the whole
                 # initialization and closed before any later SQLite call, so
                 # nothing this process does can invalidate a later comparison.
+                #
+                # From here on setup may tighten permissions, switch to WAL or
+                # unwind those changes, so it runs under a short bounded lock
+                # (see _acquire_init_lock). The preflight above is read-only
+                # and stays lock-free.
+                self._init_lock = self._acquire_init_lock(self.path)
+                if self._init_lock is None and fcntl is not None:
+                    # Another opener is initializing this cache: parse without
+                    # it rather than race its permission changes.
+                    self.path = None
+                    return
                 try:
                     # The modes are captured before the guard connects: a
                     # read-only SQLite connection can itself change a
@@ -1556,6 +1566,11 @@ class CodexRolloutCache:
         except (OSError, sqlite3.Error, ValueError):
             self._unwind(mode_before, self._modes_before)
             self._disable()
+        finally:
+            # Setup is complete (or abandoned): normal cache use is not
+            # serialized, only the mutating part was.
+            self._release_init_lock(self._init_lock)
+            self._init_lock = None
 
     def _has_pending_wal(self) -> bool:
         if self.path is None:
@@ -1972,6 +1987,51 @@ class CodexRolloutCache:
                 os.chmod(path, mode, follow_symlinks=False)
             except OSError:
                 pass
+
+    def _acquire_init_lock(self, path: Path) -> int | None:
+        """A short, bounded exclusive lock serializing cache initialization.
+
+        Two processes can tighten and unwind the same files at once, and a
+        stale restore could then reopen permissions a successful opener had
+        just secured. Modes and identity cannot tell shared success apart, so
+        the setup section runs under this lock instead. It is taken after the
+        read-only preflight and released before any normal cache use, so warm
+        readers stay concurrent. Contention is not an error: the caller skips
+        caching for this open (the rollout is simply parsed).
+
+        The lock is taken on the containing directory, not a lock file: no
+        artifact is created beside the cache, so a refused open leaves the
+        directory exactly as it was.
+        """
+        if fcntl is None:
+            return None
+        try:
+            descriptor = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_CLOEXEC)
+        except OSError:
+            return None
+        deadline = time.monotonic() + _INIT_LOCK_TIMEOUT_SECONDS
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return descriptor
+            except OSError:
+                if time.monotonic() >= deadline:
+                    os.close(descriptor)
+                    return None
+                time.sleep(0.01)
+
+    @staticmethod
+    def _release_init_lock(descriptor: int | None) -> None:
+        if descriptor is None:
+            return
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
 
     def _disable(self) -> None:
         connection = self._connection

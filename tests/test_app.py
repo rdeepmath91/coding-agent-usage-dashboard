@@ -1633,15 +1633,22 @@ class DashboardApiTests(unittest.TestCase):
         self.assertEqual(Path(dashboard_config.CODEX_ROLLOUT_CACHE_PATH).stat().st_mode & 0o077, 0)
 
     def test_codex_rollout_cache_invalidates_appended_and_replaced_files(self):
-        now_ms = int(time.time() * 1000)
-        self._write_codex_fixture(thread_id="codex-cache-invalidation")
+        # One anchor for every event in this test, at a fixed local midday so
+        # no event can fall on a different calendar day: records are grouped
+        # by day, and deriving events from the wall clock made the assertions
+        # depend on when the suite ran (they failed across midnight).
+        anchor = (datetime.datetime.now() - datetime.timedelta(days=1)).replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        base_ms = int(anchor.timestamp() * 1000)
+        self._write_codex_fixture(thread_id="codex-cache-invalidation", created_ms=base_ms, updated_ms=base_ms + 120000)
         parser = dashboard_codex._parse_codex_usage_events
         with mock.patch.object(dashboard_codex, "_parse_codex_usage_events", wraps=parser) as parse:
             dashboard_sources.codex_records(days=30)
             self.assertEqual(parse.call_count, 1)
 
             appended = {
-                "timestamp_ms": now_ms - 30000,
+                "timestamp_ms": base_ms + 180000,
                 "total": {"input_tokens": 1700, "cached_input_tokens": 450, "output_tokens": 300},
                 "delta": {"input_tokens": 200, "cached_input_tokens": 50, "output_tokens": 75},
             }
@@ -1654,7 +1661,7 @@ class DashboardApiTests(unittest.TestCase):
             replacement = Path(self.tmpdir.name) / "replacement-rollout.jsonl"
             replacement.write_text(
                 self._codex_event_line({
-                    "timestamp_ms": now_ms - 15000,
+                    "timestamp_ms": base_ms + 240000,
                     "total": {"input_tokens": 300, "cached_input_tokens": 50, "output_tokens": 25},
                     "delta": {"input_tokens": 300, "cached_input_tokens": 50, "output_tokens": 25},
                 }) + "\n",
@@ -3135,6 +3142,53 @@ class DashboardApiTests(unittest.TestCase):
         finally:
             refused.close()
         self.assertEqual(journal.read_bytes(), bytes(200) + b"unrelated document")
+        # A partially zeroed header (an interrupted transaction) cannot prove
+        # ownership either, even when its size field looks plausible: the
+        # file is preserved and caching is skipped, never opened for writes.
+        plausible = bytes(12) + bytes(4) + (6).to_bytes(4, "big") + (512).to_bytes(4, "big") + (4096).to_bytes(4, "big")
+        journal.write_bytes(plausible + bytes(512 - len(plausible)) + bytes(4096))
+        partial = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
+        try:
+            self.assertIsNone(partial._connection)
+        finally:
+            partial.close()
+        self.assertEqual(journal.read_bytes(), plausible + bytes(512 - len(plausible)) + bytes(4096))
+
+    def test_codex_rollout_cache_initialization_is_serialized(self):
+        # A concurrent opener must not tighten or unwind the same files at the
+        # same time: while one holder has the initialization lock, the other
+        # skips caching (and just parses) instead of racing its chmods.
+        cache_path = Path(self.tmpdir.name) / "serialized.sqlite3"
+        first = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
+        try:
+            self.assertIsNotNone(first._connection)
+        finally:
+            first.close()
+        holder = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
+        try:
+            self.assertIsNotNone(holder._connection)
+            descriptor = holder._acquire_init_lock(cache_path)
+            self.assertIsNotNone(descriptor)
+            original_timeout = dashboard_codex_rollout_cache._INIT_LOCK_TIMEOUT_SECONDS
+            dashboard_codex_rollout_cache._INIT_LOCK_TIMEOUT_SECONDS = 0.05
+            try:
+                contender = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
+            finally:
+                dashboard_codex_rollout_cache._INIT_LOCK_TIMEOUT_SECONDS = original_timeout
+                holder._release_init_lock(descriptor)
+            try:
+                self.assertIsNone(contender._connection)
+            finally:
+                contender.close()
+        finally:
+            holder.close()
+        # Once the lock is free the same open succeeds again: contention only
+        # skips one open, it never disables the cache.
+        reopened = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
+        try:
+            self.assertIsNotNone(reopened._connection)
+        finally:
+            reopened.close()
 
     def test_codex_rollout_cache_refuses_when_reservation_is_uncertain(self):
         cache_path = Path(self.tmpdir.name) / "uncertain.sqlite3"
