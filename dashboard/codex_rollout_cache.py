@@ -867,6 +867,12 @@ def _classify_copy(source: str, scratch: str) -> int:
         # view below: the immutable read ignores it, so accepting here would
         # trust a WAL that was never classified (a foreign one can checkpoint
         # an unrelated page over an index).
+        if _sidecar_exists(source + "-wal") and _readonly_schema_is_empty(source):
+            # An existing (even zero-length) WAL beside an empty schema: an
+            # open would initialize the pair in place, so report that instead
+            # of adopting it. The parent refuses when the sidecar cannot be
+            # shown to belong to this cache.
+            return _CHILD_INIT_EXIT
         return immutable
     if not (_sidecar_exists(source + "-wal") or pending_journal):
         # Nothing pending: the immutable view was the whole truth.
@@ -953,6 +959,26 @@ def _wal_is_pending(database: str) -> bool:
         # An unreadable WAL is not an absent one: assume it may hold frames so
         # every later check runs (and refuses when it cannot read it).
         return True
+
+
+def _readonly_schema_is_empty(source: str) -> bool:
+    """Whether source's main-file schema is empty, read-only and immutable.
+
+    No sidecar is created and nothing is written; an unreadable file counts
+    as empty so an ambiguous state is refused rather than adopted.
+    """
+    try:
+        connection = sqlite3.connect(
+            f"file:{quote(source)}?mode=ro&immutable=1", uri=True, timeout=0.1
+        )
+    except (sqlite3.Error, ValueError):
+        return True
+    try:
+        return _classify_schema(connection) == "empty"
+    except (sqlite3.Error, MemoryError):
+        return True
+    finally:
+        connection.close()
 
 
 def _copy_is_intact(scratch: str) -> bool:
@@ -1139,7 +1165,7 @@ def _preflight_child_main(source: str) -> int:
         shutil.rmtree(scratch, ignore_errors=True)
     if result == 1:
         return 0  # exit 0 means "owned"
-    return result if result in (_CHILD_FUTURE_EXIT, _CHILD_RECOVERY_EXIT, _CHILD_INDETERMINATE_EXIT) else 1
+    return result if result in (_CHILD_FUTURE_EXIT, _CHILD_RECOVERY_EXIT, _CHILD_INDETERMINATE_EXIT, _CHILD_INIT_EXIT) else 1
 
 
 def _recover_child_main(source: str, signature: tuple) -> int:
@@ -3332,8 +3358,11 @@ class CodexRolloutCache:
                     except MemoryError:
                         # A cache-only allocation failure: keep the row out of
                         # the way and continue to the direct parse instead of
-                        # failing the whole source.
+                        # failing the whole source. The connection and its
+                        # page cache are released first: under the same
+                        # pressure the parse below would otherwise fail too.
                         self._delete(cache_key)
+                        self._release_memory()
                     else:
                         try:
                             valid = _is_cached_events(events)
