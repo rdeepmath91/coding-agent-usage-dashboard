@@ -3194,10 +3194,20 @@ class CodexRolloutCache:
             return False
         return self._connection is not None
 
-    def _store(self, path: str, signature: tuple[int, int, int, int, int], events_json: str) -> None:
+    def _store(
+        self,
+        path: str,
+        signature: tuple[int, int, int, int, int],
+        events_json: str,
+        parse_started_ns: int | None = None,
+    ) -> None:
         connection = self._connection
         if connection is None:
             return
+        # A row committed after this parse began was read from a newer file
+        # state, so it must not be replaced by this (older) result even though
+        # this store runs later in wall-clock time.
+        cutoff_ns = time.time_ns() if parse_started_ns is None else parse_started_ns
         try:
             previous = connection.execute(
                 f"SELECT events_bytes FROM {_TABLE} WHERE path = ?", (path,)
@@ -3208,7 +3218,7 @@ class CodexRolloutCache:
                 if previous_bytes is None:
                     self._disable()
                     return
-            connection.execute(
+            written = connection.execute(
                 f"""
                 INSERT INTO {_TABLE} (
                     path, device, inode, size, mtime_ns, ctime_ns, events_json, events_bytes, parsed_at_ns
@@ -3222,9 +3232,21 @@ class CodexRolloutCache:
                     events_json = excluded.events_json,
                     events_bytes = excluded.events_bytes,
                     parsed_at_ns = excluded.parsed_at_ns
+                WHERE {_TABLE}.parsed_at_ns <= ?
+                   OR (
+                       {_TABLE}.device = excluded.device
+                       AND {_TABLE}.inode = excluded.inode
+                       AND {_TABLE}.size = excluded.size
+                       AND {_TABLE}.mtime_ns = excluded.mtime_ns
+                       AND {_TABLE}.ctime_ns = excluded.ctime_ns
+                   )
                 """,
-                (path, *signature, events_json, len(events_json), time.time_ns()),
+                (path, *signature, events_json, len(events_json), time.time_ns(), cutoff_ns),
             )
+            if written.rowcount == 0:
+                # A newer entry for this path survived: the conditional
+                # update matched nothing, so the counters must not change.
+                return
             if previous is None:
                 self._entry_count += 1
             else:
@@ -3394,6 +3416,9 @@ class CodexRolloutCache:
         # the over-cap writes durable. The parse still happens, just uncached.
         if self._prune_if_needed(force=True):
             self._commit_pending()
+        # Recorded before the parse: a row committed afterwards, while this
+        # parse runs, was read from a newer file state and must win.
+        parse_started_ns = time.time_ns()
         try:
             events = parser(source_path)
         except OSError:
@@ -3443,7 +3468,7 @@ class CodexRolloutCache:
             self._delete(cache_key, only_if_changed_since=signature)
             return events
         try:
-            self._store(cache_key, signature, events_json)
+            self._store(cache_key, signature, events_json, parse_started_ns)
         except MemoryError:
             # Storing is best-effort: a failed allocation there must not
             # discard an already parsed result.

@@ -2209,6 +2209,38 @@ class DashboardApiTests(unittest.TestCase):
             finally:
                 cache._disable()
 
+    def test_codex_rollout_cache_keeps_newer_entry_from_older_parse(self):
+        cache_path = Path(self.tmpdir.name) / "older-parse.sqlite3"
+        rollout_path = Path(self.tmpdir.name) / "older-parse.jsonl"
+        rollout_path.write_text("fixture", encoding="utf-8")
+        cache = dashboard_codex_rollout_cache.CodexRolloutCache(cache_path)
+        try:
+            key = str(rollout_path)
+            signature_a = dashboard_codex_rollout_cache._file_signature(key)
+            # A starts parsing here, then the rollout is appended in place.
+            parse_started_a = time.time_ns()
+            with open(rollout_path, "a", encoding="utf-8") as handle:
+                handle.write("appended\n")
+            signature_b = dashboard_codex_rollout_cache._file_signature(key)
+            self.assertNotEqual(signature_a, signature_b)
+
+            # B reads the newer state and commits first, even though A stores
+            # later in wall-clock time.
+            payload_b = '[{"timestamp_ms": 2}]'
+            cache._store(key, signature_b, payload_b, time.time_ns())
+            cache._commit_pending()
+            cache._store(key, signature_a, '[{"timestamp_ms": 1}]', parse_started_a)
+            cache._commit_pending()
+
+            conn = sqlite3.connect(cache_path)
+            try:
+                stored = conn.execute("SELECT events_json FROM rollout_usage WHERE path = ?", (key,)).fetchone()
+            finally:
+                conn.close()
+            self.assertEqual(stored[0], payload_b)
+        finally:
+            cache._disable()
+
     def test_codex_rollout_cache_recount_does_not_scan_payloads(self):
         cache_path = Path(self.tmpdir.name) / "recount.sqlite3"
         rollout_paths = [Path(self.tmpdir.name) / f"recount-{index}.jsonl" for index in range(3)]
