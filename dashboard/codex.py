@@ -37,11 +37,13 @@ def _safe_int(value, default: int | None = 0) -> int | None:
     if type(value) is bool:
         return default
     if type(value) is float:
-        # Token counts are JSON integers in a well-formed rollout. A float is
-        # never accepted, even a whole one: the JSON decoder rounds, so
-        # 1000000000000.00001 arrives as exactly 1e12 and would look valid,
-        # while int(-0.5) would turn an invalid count into 0.
-        return default
+        # int() truncates: -0.5 would become 0 (an invalid count turned
+        # valid) and 1e12 + 0.5 would slip under the field cap. A whole float
+        # is still accepted, because SQLite legitimately returns integral
+        # REALs for epoch-second timestamps.
+        if not value.is_integer():
+            return default
+        return int(value)
     try:
         return int(value)
     except (TypeError, ValueError, OverflowError):
@@ -150,12 +152,25 @@ def _extract_usage(obj: dict, payload: dict) -> tuple[dict | None, dict | None, 
     return None, None, None, ""
 
 
+def _token_count(value):
+    """A token count is a JSON integer: a float is never accepted.
+
+    The JSON decoder rounds, so 1000000000000.00001 arrives as exactly 1e12
+    and would look valid to a whole-float check. Timestamps are not read
+    through this helper, so SQLite's integral REAL epoch seconds are
+    unaffected.
+    """
+    if type(value) is float:
+        return None
+    return _safe_int(value, None)
+
+
 def _usage_fields(usage: dict | None) -> dict | None:
     if not isinstance(usage, dict):
         return None
-    raw_input = _safe_int(usage.get("input_tokens"), None)
-    output = _safe_int(usage.get("output_tokens"), None)
-    cache_read = _safe_int(usage.get("cached_input_tokens"), None)
+    raw_input = _token_count(usage.get("input_tokens"))
+    output = _token_count(usage.get("output_tokens"))
+    cache_read = _token_count(usage.get("cached_input_tokens"))
     if raw_input is None and output is None and cache_read is None:
         # sometimes nested differently; ignore
         return None

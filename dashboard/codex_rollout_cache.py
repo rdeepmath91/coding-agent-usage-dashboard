@@ -1816,17 +1816,17 @@ class CodexRolloutCache:
             signature_at_preflight: tuple = ()
             shm_at_preflight: tuple | None = None
             if exists and os.path.getsize(self.path) == 0:
-                # An empty main file beside a nonempty WAL is ambiguous: the WAL
-                # may hold an unrelated database, and any SQLite open would
-                # recover it into the empty file (or delete it). Treat it like a
-                # missing main file.
+                # An empty main file beside any sidecar is ambiguous: the
+                # sidecar may hold an unrelated database, and any SQLite open
+                # would recover it into the empty file (or delete it). Treat
+                # it like a missing main file: only a main file with no
+                # sidecars at all is treated as simply missing.
                 #
                 # An empty main file is also not provably ours when it sits
                 # beside an existing empty sidecar: SQLite would initialize
                 # that pair, so an unrelated database's zero-byte -journal
                 # (or a reader's live -wal) would be adopted and rewritten as
-                # this cache. Only a main file with no sidecars at all is
-                # treated as simply missing; an ambiguous pair is refused.
+                # this cache.
                 for suffix in ("-wal", "-shm", "-journal"):
                     sidecar = str(self.path) + suffix
                     try:
@@ -1865,6 +1865,15 @@ class CodexRolloutCache:
                 # checked, and SQLite would overwrite it.
                 shm_at_preflight = _stat_identity(str(self.path) + "-shm")
                 verdict = self._preflight()
+                if self._has_unowned_sidecars() and self._schema_would_be_initialized():
+                    # A schema-less database (perhaps already 4 KiB of header
+                    # and page) with any sidecar is not provably ours: a WAL
+                    # beside it may belong to an unrelated empty database, and
+                    # initializing here would rewrite the main file and remove
+                    # that WAL. An already-owned cache keeps its WAL/SHM, so
+                    # only a file that would be initialized is refused.
+                    self.path = None
+                    return
                 recovery_verified = False
                 if verdict == "recoverable":
                     # Our own interrupted write left a hot journal. SQLite can
@@ -2783,6 +2792,57 @@ class CodexRolloutCache:
         # (reproduced by a reviewer). SQLite itself removes its sidecars on the
         # last clean close, so leftovers are left to SQLite.
         return
+
+    def _schema_would_be_initialized(self) -> bool:
+        """Whether an open would initialize this file's schema in place.
+
+        A read-only, immutable view: it touches nothing and creates no
+        sidecar. An unreadable file counts as "would be initialized" so an
+        ambiguous state is refused rather than adopted.
+        """
+        assert self.path is not None
+        try:
+            connection = sqlite3.connect(
+                f"{self.path.as_uri()}?mode=ro&immutable=1", uri=True, timeout=0.1
+            )
+        except (sqlite3.Error, OSError, ValueError):
+            return True
+        try:
+            return _classify_schema(connection) == "empty"
+        except (sqlite3.Error, MemoryError):
+            return True
+        finally:
+            connection.close()
+
+    def _has_unowned_sidecars(self) -> bool:
+        """Whether sidecars exist that a schema-less main file cannot own.
+
+        A non-empty -wal is excluded: the preflight has already validated its
+        committed frames as this cache's (or refused it), and our own
+        interrupted write can leave the whole schema only in the WAL. An
+        empty -wal, any -shm, or any -journal beside a schema-less main file
+        may instead belong to something else.
+        """
+        assert self.path is not None
+        wal = str(self.path) + "-wal"
+        try:
+            if os.lstat(wal).st_size > 0:
+                return False
+        except FileNotFoundError:
+            pass
+        except OSError:
+            # An unreadable WAL is not an absent one.
+            return True
+        for suffix in ("-wal", "-shm", "-journal"):
+            try:
+                # lstat, not lexists: a stat error is not absence.
+                os.lstat(str(self.path) + suffix)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return True
+            return True
+        return False
 
     def _creation_is_safe(self) -> bool:
         """Whether creating the cache beside no main file is safe.
