@@ -644,33 +644,41 @@ def codex_records(
                 # disables caching for this load, never the source itself.
                 unresolved = True
                 continue
-            try:
-                # strict=True: an unresolvable component (an EIO, a symlink
-                # loop) must be an error, not a silently echoed path
-                # (non-strict realpath returns the input unchanged on an EIO,
-                # leaving the real sidecars unreserved).
-                resolved = os.path.realpath(decoded_configured, strict=True)
-                # SQLite resolves the name for its main file but creates
-                # sidecars beside the name as given (alias.db-journal next to a
-                # symlink alias.db), so both spellings must be reserved.
-                lexical = os.path.abspath(decoded_configured)
-                spellings.extend(dict.fromkeys([resolved, lexical]))
-            except FileNotFoundError:
-                # A missing source cannot be fully resolved, but its existing
-                # prefix can: 'link/../source.db' is NOT 'source.db' when link
-                # is a symlink, because '..' applies after resolution. Reserve
-                # both the resolved-prefix spelling and the lexical one, so
-                # neither interpretation can alias a source sidecar.
+            # SQLite decodes the URI, but the file on disk may literally be
+            # named "Open%20Code.db": reserve BOTH interpretations, so a
+            # literal name is never mistaken for an encoded one (reserving
+            # only the decoded spelling left the literal file unprotected).
+            for interpretation in dict.fromkeys([candidate, decoded_configured]):
                 try:
-                    spellings.extend(_missing_source_spellings(decoded_configured))
+                    # strict=True: an unresolvable component (an EIO, a symlink
+                    # loop) must be an error, not a silently echoed path
+                    # (non-strict realpath returns the input unchanged on an
+                    # EIO, leaving the real sidecars unreserved).
+                    resolved = os.path.realpath(interpretation, strict=True)
+                    # SQLite resolves the name for its main file but creates
+                    # sidecars beside the name as given (alias.db-journal next
+                    # to a symlink alias.db), so both spellings must be
+                    # reserved.
+                    lexical = os.path.abspath(interpretation)
+                    spellings.extend(dict.fromkeys([resolved, lexical]))
+                except FileNotFoundError:
+                    # A missing source cannot be fully resolved, but its
+                    # existing prefix can: 'link/../source.db' is NOT
+                    # 'source.db' when link is a symlink, because '..' applies
+                    # after resolution. Reserve both the resolved-prefix
+                    # spelling and the lexical one, so neither interpretation
+                    # can alias a source sidecar.
+                    try:
+                        spellings.extend(_missing_source_spellings(interpretation))
+                    except (OSError, ValueError, RecursionError):
+                        # abspath or the prefix walk failed (a removed working
+                        # directory): an unidentifiable source disables caching.
+                        unresolved = True
                 except (OSError, ValueError, RecursionError):
-                    # abspath or the prefix walk failed (a removed working
-                    # directory): an unidentifiable source disables caching.
+                    # A source whose identity is unknown might be aliased:
+                    # caching is skipped for this load rather than risking
+                    # its sidecars.
                     unresolved = True
-            except (OSError, ValueError, RecursionError):
-                # A source whose identity is unknown might be aliased: caching
-                # is skipped for this load rather than risking its sidecars.
-                unresolved = True
         if unresolved:
             all_sources_resolved = False
             continue
