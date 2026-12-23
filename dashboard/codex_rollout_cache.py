@@ -867,11 +867,11 @@ def _classify_copy(source: str, scratch: str) -> int:
         # view below: the immutable read ignores it, so accepting here would
         # trust a WAL that was never classified (a foreign one can checkpoint
         # an unrelated page over an index).
-        if _sidecar_exists(source + "-wal") and _readonly_schema_is_empty(source):
-            # An existing (even zero-length) WAL beside an empty schema: an
-            # open would initialize the pair in place, so report that instead
-            # of adopting it. The parent refuses when the sidecar cannot be
-            # shown to belong to this cache.
+        if _any_sidecar_exists(source) and _readonly_schema_is_empty(source):
+            # An existing (even zero-length) WAL, SHM or journal beside an
+            # empty schema: an open would initialize the pair in place and
+            # rewrite or remove that sidecar, so report that instead of
+            # adopting it. The parent refuses whenever a sidecar exists.
             return _CHILD_INIT_EXIT
         return immutable
     if not (_sidecar_exists(source + "-wal") or pending_journal):
@@ -1021,6 +1021,23 @@ def _copy_schema_is_empty(scratch: str) -> bool:
         return True
     finally:
         connection.close()
+
+
+def _any_sidecar_exists(database: str) -> bool:
+    """Whether a WAL, SHM or journal exists beside database.
+
+    Only stat is used, so no file is opened. An unreadable sidecar counts as
+    existing: an ambiguous state is refused rather than adopted.
+    """
+    for suffix in ("-wal", "-shm", "-journal"):
+        try:
+            os.lstat(database + suffix)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        return True
+    return False
 
 
 def _wal_is_intact(database: str) -> bool:
@@ -2492,12 +2509,12 @@ class CodexRolloutCache:
             # right, but remembering it would make the failure permanent.
             return "foreign"
         if completed.returncode == _CHILD_INIT_EXIT:
-            # Ours, but empty: an open would initialize it in place. Only a
-            # sidecar-free file is adopted; a WAL-mode pair is not, since the
-            # WAL may belong to an unrelated empty database. This never opens
-            # the database in the parent (closing a descriptor would release
-            # this process's SQLite locks on it).
-            return "owned" if not self._has_unowned_sidecars() else "foreign"
+            # Ours, but empty: an open would initialize it in place. Any
+            # existing sidecar may belong to an unrelated empty database, so
+            # only a sidecar-free file is adopted. This never opens the
+            # database in the parent (closing a descriptor would release this
+            # process's SQLite locks on it).
+            return "owned" if not _any_sidecar_exists(str(self.path)) else "foreign"
         if completed.returncode < 0:
             # Killed by a signal: no decision was made.
             return "foreign"
@@ -2847,36 +2864,6 @@ class CodexRolloutCache:
         # (reproduced by a reviewer). SQLite itself removes its sidecars on the
         # last clean close, so leftovers are left to SQLite.
         return
-
-    def _has_unowned_sidecars(self) -> bool:
-        """Whether sidecars exist that a schema-less main file cannot own.
-
-        A non-empty -wal is excluded: the preflight has already validated its
-        committed frames as this cache's (or refused it), and our own
-        interrupted write can leave the whole schema only in the WAL. An
-        empty -wal, any -shm, or any -journal beside a schema-less main file
-        may instead belong to something else.
-        """
-        assert self.path is not None
-        wal = str(self.path) + "-wal"
-        try:
-            if os.lstat(wal).st_size > 0:
-                return False
-        except FileNotFoundError:
-            pass
-        except OSError:
-            # An unreadable WAL is not an absent one.
-            return True
-        for suffix in ("-wal", "-shm", "-journal"):
-            try:
-                # lstat, not lexists: a stat error is not absence.
-                os.lstat(str(self.path) + suffix)
-            except FileNotFoundError:
-                continue
-            except OSError:
-                return True
-            return True
-        return False
 
     def _creation_is_safe(self) -> bool:
         """Whether creating the cache beside no main file is safe.
