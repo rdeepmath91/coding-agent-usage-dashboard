@@ -872,6 +872,50 @@ class DashboardApiTests(unittest.TestCase):
                 self.assertEqual(len(codex_sources), 1, label)
                 self.assertEqual(codex_sources[0].get('session_tokens'), expected, label)
 
+    def test_overview_ignores_fractional_token_usage(self):
+        # int() truncation used to turn -0.5 into 0 (a "valid" count) and
+        # 1e12 + 0.5 into a value under the field cap. A fractional token
+        # count is malformed metadata and must never be counted.
+        now_ms = int(time.time() * 1000)
+        valid_first = {
+            "timestamp_ms": now_ms - 90000,
+            "total": {"input_tokens": 1000, "cached_input_tokens": 0, "output_tokens": 500},
+            "delta": {"input_tokens": 1000, "cached_input_tokens": 0, "output_tokens": 500},
+        }
+        fractional = {
+            "timestamp_ms": now_ms - 60000,
+            "total": {"input_tokens": -0.5, "cached_input_tokens": 0, "output_tokens": 120},
+            "delta": {"input_tokens": -0.5, "cached_input_tokens": 0, "output_tokens": 120},
+        }
+        oversized_fraction = {
+            "timestamp_ms": now_ms - 45000,
+            "total": {"input_tokens": 10**12 + 0.5, "cached_input_tokens": 0, "output_tokens": 0},
+            "delta": {"input_tokens": 10**12 + 0.5, "cached_input_tokens": 0, "output_tokens": 0},
+        }
+        valid_second = {
+            "timestamp_ms": now_ms - 30000,
+            "total": {"input_tokens": 1100, "cached_input_tokens": 0, "output_tokens": 550},
+            "delta": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 50},
+        }
+        self._write_codex_fixture(
+            events=[valid_first, fractional, oversized_fraction, valid_second]
+        )
+
+        # The fractional input counts are not counted; the oversized one is
+        # rejected outright. (The malformed events' other fields are handled
+        # by the existing field-level normalization, tracked in a follow-up.)
+        expected = 3270
+        for label in ("cold", "warm"):
+            with self.subTest(label):
+                dashboard_snapshot.clear_dashboard_snapshot_cache()
+                dashboard_codex_loader.clear_codex_loader_cache()
+                overview = self.client.get('/api/overview?days=30').get_json()
+                codex_sources = [
+                    item for item in overview.get('tool_sources', []) if item.get('id') == 'codex'
+                ]
+                self.assertEqual(len(codex_sources), 1, label)
+                self.assertEqual(codex_sources[0].get('session_tokens'), expected, label)
+
     def test_overview_refreshes_codex_after_rollout_only_change(self):
         self._write_codex_fixture(thread_id="codex-rollout-only")
         dashboard_snapshot.clear_dashboard_snapshot_cache()

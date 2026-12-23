@@ -16,7 +16,7 @@ from pathlib import Path
 
 from . import config
 from .config import display_path
-from .codex_rollout_cache import CodexRolloutCache, MAX_TIMESTAMP_MS
+from .codex_rollout_cache import CodexRolloutCache, MAX_TIMESTAMP_MS, MAX_TOKEN_VALUE
 from .intervals import resolve_bounds
 from .pricing import estimate_cost, normalize_model, normalize_provider_model, pricing_model_resolution
 from .token_metrics import effective_token_total
@@ -34,6 +34,16 @@ _MAX_SYMLINK_HOPS = 16
 def _safe_int(value, default: int | None = 0) -> int | None:
     if value is None:
         return default
+    if type(value) is bool:
+        return default
+    if type(value) is float:
+        # A token count is a whole number: a fractional value is malformed
+        # metadata, not something to truncate (int(-0.5) == 0 would turn an
+        # invalid count into a valid one, and int(1e12 + 0.5) would slip under
+        # the field cap).
+        if not value.is_integer():
+            return default
+        value = int(value)
     try:
         return int(value)
     except (TypeError, ValueError, OverflowError):
@@ -214,6 +224,18 @@ def _normalize_delta(delta: dict | None) -> dict | None:
     return out
 
 
+def _valid_usage(fields: dict) -> bool:
+    """Whether a normalized usage dict satisfies the token field contract.
+
+    Mirrors the cache's own check (dashboard.codex_rollout_cache) so a value
+    that would be rejected there is never treated as a valid snapshot here.
+    """
+    for item in fields.values():
+        if item is not None and (type(item) is not int or not 0 <= item <= MAX_TOKEN_VALUE):
+            return False
+    return True
+
+
 def _event_identity(event: dict) -> tuple | None:
     rid = event.get("response_id")
     if rid:
@@ -226,7 +248,12 @@ def _event_identity(event: dict) -> tuple | None:
             if not fields:
                 return None
             return tuple((key, fields.get(key)) for key in ("raw_input_tokens", "output_tokens", "cache_read_tokens"))
-        return ("snapshot", timestamp, event.get("kind"), signature(total), signature(delta))
+        # Malformed metadata (a dropped field, a fractional count) is never a
+        # duplicate of a well-formed event: including the validity flag keeps
+        # a bad snapshot from suppressing the valid one that repeats it.
+        def validity(fields):
+            return fields is not None and _valid_usage(fields)
+        return ("snapshot", timestamp, event.get("kind"), signature(total), signature(delta), validity(total), validity(delta))
     return None
 
 
