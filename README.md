@@ -14,6 +14,11 @@ Right now the active sources are:
 Codex interval totals come from timestamped rollout usage events inside the
 selected range. Repeated cumulative snapshots are deduplicated, so a
 long-lived thread does not pull older usage into a recent window.
+Parsed usage metadata is cached in `~/.cache/coding-agent-usage-dashboard/`
+(or `$XDG_CACHE_HOME`) and invalidated when rollout file metadata changes. The
+cache stores selected usage-event metadata, not rollout text, and hashes local
+rollout paths. It is bounded and rebuildable; `DASHBOARD_CODEX_ROLLOUT_CACHE_PATH`
+can override its location.
 
 ## Setup
 

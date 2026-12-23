@@ -11,21 +11,42 @@ import datetime
 import json
 import os
 import sqlite3
+import urllib.parse
 from pathlib import Path
 
 from . import config
 from .config import display_path
+from .codex_rollout_cache import CodexRolloutCache, MAX_TIMESTAMP_MS, MAX_TOKEN_VALUE
 from .intervals import resolve_bounds
 from .pricing import estimate_cost, normalize_model, normalize_provider_model, pricing_model_resolution
 from .token_metrics import effective_token_total
+
+# Rollout-backed results are only reused for this long; older snapshots re-read the
+# (signature-cached) rollouts so appends are reflected without a state-db write. This is
+# result freshness, independent of how long parsed cache entries stay revalidatable.
+ROLLOUT_FRESHNESS_SECONDS = 300
+
+# Dangling symlink chains are followed this many hops at most when reserving a
+# missing source's real spelling; beyond that the chain is not worth resolving.
+_MAX_SYMLINK_HOPS = 16
 
 
 def _safe_int(value, default: int | None = 0) -> int | None:
     if value is None:
         return default
+    if type(value) is bool:
+        return default
+    if type(value) is float:
+        # int() truncates: -0.5 would become 0 (an invalid count turned
+        # valid) and 1e12 + 0.5 would slip under the field cap. A whole float
+        # is still accepted, because SQLite legitimately returns integral
+        # REALs for epoch-second timestamps.
+        if not value.is_integer():
+            return default
+        return int(value)
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -45,27 +66,41 @@ def _line_has_usage(line: str) -> bool:
 def _parse_ts_ms(value) -> int | None:
     if value is None:
         return None
-    if isinstance(value, (int, float)):
-        # could be seconds or ms
-        v = int(value)
-        if v > 10_000_000_000:  # already ms
-            return v
-        if v > 0:
-            return v * 1000
+    if isinstance(value, bool):
         return None
+    if isinstance(value, (int, float)):
+        if value <= 0 or value > MAX_TIMESTAMP_MS:
+            return None
+        # could be seconds or ms
+        try:
+            v = int(value)
+        except (ValueError, OverflowError):
+            return None
+        timestamp_ms = v if v > 10_000_000_000 else v * 1000
+        return timestamp_ms if timestamp_ms <= MAX_TIMESTAMP_MS else None
     if isinstance(value, str):
         raw = value.strip()
         if not raw:
             return None
         # numeric string
         if raw.isdigit():
-            return _parse_ts_ms(int(raw))
+            digits = raw.lstrip("0") or "0"
+            max_digits = str(MAX_TIMESTAMP_MS)
+            if len(digits) > len(max_digits) or (
+                len(digits) == len(max_digits) and digits > max_digits
+            ):
+                return None
+            try:
+                return _parse_ts_ms(int(digits))
+            except (ValueError, OverflowError):
+                return None
         try:
             # ISO8601
             dt = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
-            return int(dt.timestamp() * 1000)
-        except ValueError:
+            timestamp_ms = int(dt.timestamp() * 1000)
+        except (ValueError, OverflowError, OSError):
             return None
+        return timestamp_ms if 0 < timestamp_ms <= MAX_TIMESTAMP_MS else None
     return None
 
 
@@ -73,8 +108,16 @@ def _extract_usage(obj: dict, payload: dict) -> tuple[dict | None, dict | None, 
     """Return (cumulative_total, delta, response_id, kind)."""
     if not isinstance(payload, dict):
         payload = {}
-    ptype = payload.get("type") or obj.get("type") or ""
-    response_id = payload.get("response_id") or obj.get("response_id")
+    ptype = payload.get("type")
+    if not isinstance(ptype, str) or not ptype:
+        ptype = obj.get("type")
+    if not isinstance(ptype, str):
+        ptype = ""
+    response_id = payload.get("response_id")
+    if not isinstance(response_id, str) or not response_id:
+        response_id = obj.get("response_id")
+    if not isinstance(response_id, str):
+        response_id = None
 
     # token_usage_record: fixture writes top-level type token_usage_record with payload fields
     if ptype == "token_usage_record" or obj.get("type") == "token_usage_record":
@@ -109,12 +152,41 @@ def _extract_usage(obj: dict, payload: dict) -> tuple[dict | None, dict | None, 
     return None, None, None, ""
 
 
+def _timestamp_ms(value, default: int) -> int:
+    """Milliseconds from a SQLite timestamp column, rounding fractions.
+
+    Epoch seconds are often stored as REAL, so ``created_at * 1000`` is a
+    fractional millisecond. Milliseconds are the finest unit the dashboard
+    represents, so rounding keeps the timestamp instead of discarding it.
+    """
+    if type(value) is float:
+        try:
+            return int(round(value))
+        except (OverflowError, ValueError):
+            return default
+    result = _safe_int(value, default)
+    return default if result is None else result
+
+
+def _token_count(value):
+    """A token count is a JSON integer: a float is never accepted.
+
+    The JSON decoder rounds, so 1000000000000.00001 arrives as exactly 1e12
+    and would look valid to a whole-float check. Timestamps are not read
+    through this helper, so SQLite's integral REAL epoch seconds are
+    unaffected.
+    """
+    if type(value) is float:
+        return None
+    return _safe_int(value, None)
+
+
 def _usage_fields(usage: dict | None) -> dict | None:
     if not isinstance(usage, dict):
         return None
-    raw_input = _safe_int(usage.get("input_tokens"), None)
-    output = _safe_int(usage.get("output_tokens"), None)
-    cache_read = _safe_int(usage.get("cached_input_tokens"), None)
+    raw_input = _token_count(usage.get("input_tokens"))
+    output = _token_count(usage.get("output_tokens"))
+    cache_read = _token_count(usage.get("cached_input_tokens"))
     if raw_input is None and output is None and cache_read is None:
         # sometimes nested differently; ignore
         return None
@@ -181,6 +253,18 @@ def _normalize_delta(delta: dict | None) -> dict | None:
     return out
 
 
+def _valid_usage(fields: dict) -> bool:
+    """Whether a normalized usage dict satisfies the token field contract.
+
+    Mirrors the cache's own check (dashboard.codex_rollout_cache) so a value
+    that would be rejected there is never treated as a valid snapshot here.
+    """
+    for item in fields.values():
+        if item is not None and (type(item) is not int or not 0 <= item <= MAX_TOKEN_VALUE):
+            return False
+    return True
+
+
 def _event_identity(event: dict) -> tuple | None:
     rid = event.get("response_id")
     if rid:
@@ -193,7 +277,12 @@ def _event_identity(event: dict) -> tuple | None:
             if not fields:
                 return None
             return tuple((key, fields.get(key)) for key in ("raw_input_tokens", "output_tokens", "cache_read_tokens"))
-        return ("snapshot", timestamp, event.get("kind"), signature(total), signature(delta))
+        # Malformed metadata (a dropped field, a fractional count) is never a
+        # duplicate of a well-formed event: including the validity flag keeps
+        # a bad snapshot from suppressing the valid one that repeats it.
+        def validity(fields):
+            return fields is not None and _valid_usage(fields)
+        return ("snapshot", timestamp, event.get("kind"), signature(total), signature(delta), validity(total), validity(delta))
     return None
 
 
@@ -273,6 +362,8 @@ def _decode_selected_object(text: str, pos: int, fields: dict) -> tuple[dict, in
         if text[pos] == "}":
             return result, pos + 1
         key, pos = decoder.raw_decode(text, pos)
+        if not isinstance(key, str):
+            raise ValueError("Invalid JSON object key")
         while pos < len(text) and text[pos].isspace():
             pos += 1
         if pos >= len(text) or text[pos] != ":":
@@ -292,48 +383,53 @@ def _decode_selected_object(text: str, pos: int, fields: dict) -> tuple[dict, in
                 result[key], pos = decoder.raw_decode(text, pos)
 
 
-def _iter_codex_usage_events(path: str | None) -> list[dict]:
+def _parse_codex_usage_events(path: str) -> list[dict]:
     """Metadata-only extraction of usage events from a rollout JSONL."""
-    if not path:
-        return []
     p = Path(path)
-    if not p.exists():
-        return []
     events: list[dict] = []
-    try:
-        with p.open("r", encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                if not _line_has_usage(line):
-                    continue
-                try:
-                    obj, _ = _decode_selected_object(line, 0, _EVENT_FIELDS)
-                except (json.JSONDecodeError, ValueError):
-                    continue
-                if not isinstance(obj, dict):
-                    continue
-                payload = obj.get("payload")
-                if not isinstance(payload, dict):
-                    continue
-                total, delta, response_id, kind = _extract_usage(obj, payload)
-                total_f = _usage_fields(total)
-                delta_f = _usage_fields(delta)
-                if not _has_any_token_value(total_f) and not _has_any_token_value(delta_f):
-                    continue
-                ts_ms = _parse_ts_ms(obj.get("timestamp"))
-                # some events carry timestamp elsewhere
-                if ts_ms is None:
-                    ts_ms = _parse_ts_ms(payload.get("timestamp"))
-                events.append({
-                    "timestamp_ms": ts_ms,
-                    "total": total_f,
-                    "delta": delta_f,
-                    "response_id": response_id,
-                    "kind": kind,
-                })
-    except OSError:
-        return []
+    with p.open("r", encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            if not _line_has_usage(line):
+                continue
+            try:
+                obj, _ = _decode_selected_object(line, 0, _EVENT_FIELDS)
+            except (json.JSONDecodeError, ValueError, IndexError, RecursionError):
+                continue
+            if not isinstance(obj, dict):
+                continue
+            payload = obj.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            total, delta, response_id, kind = _extract_usage(obj, payload)
+            total_f = _usage_fields(total)
+            delta_f = _usage_fields(delta)
+            if not _has_any_token_value(total_f) and not _has_any_token_value(delta_f):
+                continue
+            ts_ms = _parse_ts_ms(obj.get("timestamp"))
+            # some events carry timestamp elsewhere
+            if ts_ms is None:
+                ts_ms = _parse_ts_ms(payload.get("timestamp"))
+            events.append({
+                "timestamp_ms": ts_ms,
+                "total": total_f,
+                "delta": delta_f,
+                "response_id": response_id,
+                "kind": kind,
+            })
     # preserve file order; timestamps may be missing but usually present
     return events
+
+
+def _iter_codex_usage_events(
+    path: str | None,
+    cache: CodexRolloutCache | None = None,
+) -> list[dict]:
+    if not path:
+        return []
+    if cache is not None:
+        return cache.get_or_parse(path, _parse_codex_usage_events)
+    with CodexRolloutCache(config.CODEX_ROLLOUT_CACHE_PATH) as rollout_cache:
+        return rollout_cache.get_or_parse(path, _parse_codex_usage_events)
 
 def _collect_deltas(events: list[dict], *, include_unanchored_total: bool = True) -> list[dict]:
     """Convert raw events to per-event positive deltas, deduping repeats."""
@@ -428,6 +524,44 @@ def _sum_delta_fields(events: list[dict]) -> dict:
     }
 
 
+def _missing_source_spellings(configured: str) -> list[str]:
+    """Every plausible spelling of a source path that does not exist yet.
+
+    A missing path cannot be resolved, but its existing prefix can. The
+    resolved-prefix spelling is what SQLite would open ('link/../x' with link
+    -> real/sub is real/x), while the lexical abspath is what a naive reader
+    expects. Reserving both means neither interpretation can alias a source
+    sidecar. Raises like abspath (OSError, ValueError) when the path itself
+    cannot be made absolute.
+    """
+    lexical = os.path.abspath(configured)
+    prefix, tail = configured, []
+    hops = 0
+    while prefix:
+        try:
+            resolved = os.path.realpath(prefix, strict=True)
+        except FileNotFoundError:
+            head, name = os.path.split(prefix)
+            if not name or head == prefix:
+                break
+            if os.path.islink(prefix):
+                # A dangling symlink: SQLite resolves the whole chain before
+                # opening, so follow it (bounded) and keep the remaining tail.
+                hops += 1
+                if hops > _MAX_SYMLINK_HOPS:
+                    return [os.path.normpath(lexical)]
+                target = os.readlink(prefix)
+                if not os.path.isabs(target):
+                    target = os.path.join(head, target)
+                prefix = os.path.normpath(target)
+                continue
+            tail.insert(0, name)
+            prefix = head
+            continue
+        return [os.path.join(resolved, *tail), os.path.normpath(lexical)]
+    return [os.path.normpath(lexical)]
+
+
 def codex_records(
     days: int | None = None,
     *,
@@ -481,6 +615,12 @@ def codex_records(
             ORDER BY COALESCE(updated_at_ms, updated_at * 1000, created_at_ms, created_at * 1000) DESC
         """, params).fetchall()
 
+    def _all_rollout_paths() -> list[str]:
+        return [
+            row[0]
+            for row in conn.execute("SELECT rollout_path FROM threads WHERE rollout_path IS NOT NULL").fetchall()
+        ]
+
     conn = sqlite3.connect(f"file:{config.CODEX_STATE_PATH}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     updated_column = "COALESCE(updated_at_ms, updated_at * 1000, created_at_ms, created_at * 1000)"
@@ -501,106 +641,209 @@ def codex_records(
                 rows = _fetch_rows_without_preview(conn, where, qparams)
             else:
                 raise
+        # Every rollout the dashboard could read, not just the range-selected rows:
+        # a cache-path override must never overwrite any of them. Read before the
+        # connection closes. A failure here only disables caching: one malformed
+        # path must not degrade the selected rows.
+        try:
+            all_rollout_paths = _all_rollout_paths()
+        except (sqlite3.Error, UnicodeDecodeError, ValueError, MemoryError):
+            # A reservation query that cannot be materialized is not a reason
+            # to fail the source: skip caching instead.
+            all_rollout_paths = []
+            reserve_all = False
+        else:
+            reserve_all = True
     finally:
         conn.close()
 
     records: list[dict] = []
-    for row in rows:
-        events = _iter_codex_usage_events(row["rollout_path"])
-        deltas = _collect_deltas(
-            events,
-            include_unanchored_total=start_ms is None and end_ms is None,
-        )
-        # filter by event timestamp
-        filtered: list[dict] = []
-        for ev in deltas:
-            ts = ev.get("timestamp_ms")
-            if ts is None:
-                # no timestamp: only include when no explicit interval
-                if start_ms is None and end_ms is None:
-                    filtered.append(ev)
+    # The state databases and their SQLite sidecars are sources too: a cache
+    # sidecar aliasing them would corrupt a database the dashboard reads.
+    # SQLite resolves the main filename before appending sidecar suffixes, so
+    # reserve the real filename, not the symlink the user configured. A path
+    # that cannot be resolved (an I/O error, a removed working directory) is
+    # skipped: the fetched rows are still parsed below. Every configured source
+    # database is reserved, not only Codex's: the cache override is
+    # user-controlled, and a cache that aliased another source's live sidecar
+    # would overwrite it. Each is resolved the same way SQLite resolves it
+    # before appending a sidecar suffix.
+    source_paths = []
+    all_sources_resolved = True
+    for configured in (
+        config.CODEX_STATE_PATH,
+        config.DB_PATH,
+        config.HERMES_STATE_PATH,
+        config.CURSOR_STATE_PATH,
+    ):
+        # The dashboard reads these sources as file: URIs
+        # (sqlite3.connect(f"file:{path}?mode=ro", uri=True)). SQLite cuts the
+        # filename at the first RAW "#" or "?" (before percent-decoding), then
+        # percent-decodes it, then resolves it as a filesystem path. So
+        # "real.db?mode=ro#frag" opens real.db, and "alias.db#frag" opens
+        # alias.db (a symlink target is only followed afterwards). Mirror that
+        # order exactly: split first, decode second, resolve third.
+        candidates = [configured]
+        # The earliest of either delimiter ends the filename, not "#" first:
+        # in "real.db?mode=ro#frag" the query starts at "?", so the file is
+        # "real.db", not "real.db?mode=ro".
+        cut = min((configured.find(d) for d in ("#", "?") if d in configured), default=-1)
+        if cut > 0:
+            candidates.append(configured[:cut])
+        spellings: list[str] = []
+        unresolved = False
+        for candidate in dict.fromkeys(candidates):
+            try:
+                decoded_configured = urllib.parse.unquote(candidate, errors="strict")
+            except (UnicodeDecodeError, ValueError, MemoryError):
+                # Undecodable or unallocatable: an unidentifiable source
+                # disables caching for this load, never the source itself.
+                unresolved = True
                 continue
-            if start_ms is not None and ts < start_ms:
-                continue
-            if end_ms is not None and ts >= end_ms:
-                continue
-            filtered.append(ev)
-        if not filtered:
+            # SQLite decodes the URI, but the file on disk may literally be
+            # named "Open%20Code.db": reserve BOTH interpretations, so a
+            # literal name is never mistaken for an encoded one (reserving
+            # only the decoded spelling left the literal file unprotected).
+            for interpretation in dict.fromkeys([candidate, decoded_configured]):
+                try:
+                    # strict=True: an unresolvable component (an EIO, a symlink
+                    # loop) must be an error, not a silently echoed path
+                    # (non-strict realpath returns the input unchanged on an
+                    # EIO, leaving the real sidecars unreserved).
+                    resolved = os.path.realpath(interpretation, strict=True)
+                    # SQLite resolves the name for its main file but creates
+                    # sidecars beside the name as given (alias.db-journal next
+                    # to a symlink alias.db), so both spellings must be
+                    # reserved.
+                    lexical = os.path.abspath(interpretation)
+                    spellings.extend(dict.fromkeys([resolved, lexical]))
+                except FileNotFoundError:
+                    # A missing source cannot be fully resolved, but its
+                    # existing prefix can: 'link/../source.db' is NOT
+                    # 'source.db' when link is a symlink, because '..' applies
+                    # after resolution. Reserve both the resolved-prefix
+                    # spelling and the lexical one, so neither interpretation
+                    # can alias a source sidecar.
+                    try:
+                        spellings.extend(_missing_source_spellings(interpretation))
+                    except (OSError, ValueError, RecursionError):
+                        # abspath or the prefix walk failed (a removed working
+                        # directory): an unidentifiable source disables caching.
+                        unresolved = True
+                except (OSError, ValueError, RecursionError):
+                    # A source whose identity is unknown might be aliased:
+                    # caching is skipped for this load rather than risking
+                    # its sidecars.
+                    unresolved = True
+        if unresolved:
+            all_sources_resolved = False
             continue
+        for spelling in dict.fromkeys(spellings):
+            source_paths.append(spelling)
+            source_paths.extend(f"{spelling}{suffix}" for suffix in ("-wal", "-shm", "-journal"))
+    reserved = (
+        all_rollout_paths
+        + [row["rollout_path"] for row in rows if row["rollout_path"]]
+        + source_paths
+    )
+    cache_path = config.CODEX_ROLLOUT_CACHE_PATH if reserve_all and all_sources_resolved else None
+    with CodexRolloutCache(cache_path, reserved_paths=reserved) as rollout_cache:
+        for row in rows:
+            events = _iter_codex_usage_events(row["rollout_path"], cache=rollout_cache)
+            deltas = _collect_deltas(
+                events,
+                include_unanchored_total=start_ms is None and end_ms is None,
+            )
+            # filter by event timestamp
+            filtered: list[dict] = []
+            for ev in deltas:
+                ts = ev.get("timestamp_ms")
+                if ts is None:
+                    # no timestamp: only include when no explicit interval
+                    if start_ms is None and end_ms is None:
+                        filtered.append(ev)
+                    continue
+                if start_ms is not None and ts < start_ms:
+                    continue
+                if end_ms is not None and ts >= end_ms:
+                    continue
+                filtered.append(ev)
+            if not filtered:
+                continue
 
-        # group by local event date
-        by_date: dict[str, list[dict]] = {}
-        for ev in filtered:
-            ts = ev.get("timestamp_ms")
-            if ts is None:
-                day = None
-            else:
-                day = datetime.datetime.fromtimestamp(ts / 1000).date().isoformat()
-            key = day or "unknown"
-            by_date.setdefault(key, []).append(ev)
+            # group by local event date
+            by_date: dict[str, list[dict]] = {}
+            for ev in filtered:
+                ts = ev.get("timestamp_ms")
+                if ts is None:
+                    day = None
+                else:
+                    day = datetime.datetime.fromtimestamp(ts / 1000).date().isoformat()
+                key = day or "unknown"
+                by_date.setdefault(key, []).append(ev)
 
-        model_id = row["model"] or "unknown"
-        provider = row["model_provider"] or "unknown"
-        provider, model_id = normalize_provider_model(provider, model_id)
-        created_ms = _safe_int(row["created_ms"], 0) or 0
-        updated_ms = _safe_int(row["updated_ms"], created_ms) or created_ms
-        created_dt = datetime.datetime.fromtimestamp(created_ms / 1000) if created_ms else None
-        updated_dt = datetime.datetime.fromtimestamp(updated_ms / 1000) if updated_ms else None
-        thread_id = row["id"]
-        title = row["title"] or (row["preview"] if "preview" in row.keys() else "") or thread_id
-        cwd = row["cwd"]
+            model_id = row["model"] or "unknown"
+            provider = row["model_provider"] or "unknown"
+            provider, model_id = normalize_provider_model(provider, model_id)
+            created_ms = _timestamp_ms(row["created_ms"], 0) or 0
+            updated_ms = _timestamp_ms(row["updated_ms"], created_ms) or created_ms
+            created_dt = datetime.datetime.fromtimestamp(created_ms / 1000) if created_ms else None
+            updated_dt = datetime.datetime.fromtimestamp(updated_ms / 1000) if updated_ms else None
+            thread_id = row["id"]
+            title = row["title"] or (row["preview"] if "preview" in row.keys() else "") or thread_id
+            cwd = row["cwd"]
 
-        for day_key, day_events in by_date.items():
-            totals = _sum_delta_fields(day_events)
-            raw_input_tokens = totals.get("raw_input_tokens")
-            output_tokens = totals.get("output_tokens")
-            cache_read = totals.get("cache_read_tokens")
-            input_tokens = raw_input_tokens
-            if raw_input_tokens is not None and cache_read is not None:
-                input_tokens = max(0, raw_input_tokens - cache_read)
-            # representative timestamp: latest event in day
-            ts_vals = [ev.get("timestamp_ms") for ev in day_events if ev.get("timestamp_ms")]
-            rep_ts = max(ts_vals) if ts_vals else updated_ms
-            rep_dt = datetime.datetime.fromtimestamp(rep_ts / 1000) if rep_ts else updated_dt
-            date_value = day_key if day_key != "unknown" else (rep_dt.date().isoformat() if rep_dt else None)
-            records.append({
-                "tool": "Codex CLI",
-                "tool_id": "codex",
-                "tool_color": config.TOOL_COLOR_MAP.get("codex", "#BA68C8"),
-                "source_path": display_path(config.CODEX_SOURCE_PATH),
-                "id": thread_id,
-                "session_id": thread_id,
-                "timestamp": rep_ts,
-                "created": rep_dt.strftime("%Y-%m-%d %H:%M:%S") if rep_dt else None,
-                "created_at": created_dt.strftime("%Y-%m-%d %H:%M:%S") if created_dt else None,
-                "updated": updated_dt.strftime("%Y-%m-%d %H:%M:%S") if updated_dt else None,
-                "date": date_value,
-                "title": title,
-                "directory": cwd,
-                "provider": provider,
-                "model_id": model_id,
-                "model": f"{provider}/{model_id}",
-                "chart_model_id": f"{provider}/{model_id}",
-                "label": normalize_model(json.dumps({"id": model_id, "providerID": provider}))["label"],
-                "sessions": 1,
-                "messages": len(day_events),
-                "tokens_input": input_tokens,
-                "raw_tokens_input": raw_input_tokens,
-                "tokens_output": output_tokens,
-                "tokens_total": (input_tokens or 0) + (output_tokens or 0) if input_tokens is not None and output_tokens is not None else None,
-                "tokens_effective_total": effective_token_total(
-                    (input_tokens or 0) + (output_tokens or 0) if input_tokens is not None and output_tokens is not None else None,
-                    cache_read,
-                    None,
-                ),
-                "cache_read": cache_read,
-                "cache_write": None,
-                "cache_write_available": False,
-                "metrics_note": "Codex interval totals use timestamped rollout usage events inside the selected range (deltas/snapshots deduped; metadata-only parse). Cache write is unavailable.",
-                "files_changed": None,
-                "additions": None,
-                "deletions": None,
-            })
+            for day_key, day_events in by_date.items():
+                totals = _sum_delta_fields(day_events)
+                raw_input_tokens = totals.get("raw_input_tokens")
+                output_tokens = totals.get("output_tokens")
+                cache_read = totals.get("cache_read_tokens")
+                input_tokens = raw_input_tokens
+                if raw_input_tokens is not None and cache_read is not None:
+                    input_tokens = max(0, raw_input_tokens - cache_read)
+                # representative timestamp: latest event in day
+                ts_vals = [ev.get("timestamp_ms") for ev in day_events if ev.get("timestamp_ms")]
+                rep_ts = max(ts_vals) if ts_vals else updated_ms
+                rep_dt = datetime.datetime.fromtimestamp(rep_ts / 1000) if rep_ts else updated_dt
+                date_value = day_key if day_key != "unknown" else (rep_dt.date().isoformat() if rep_dt else None)
+                records.append({
+                    "tool": "Codex CLI",
+                    "tool_id": "codex",
+                    "tool_color": config.TOOL_COLOR_MAP.get("codex", "#BA68C8"),
+                    "source_path": display_path(config.CODEX_SOURCE_PATH),
+                    "id": thread_id,
+                    "session_id": thread_id,
+                    "timestamp": rep_ts,
+                    "created": rep_dt.strftime("%Y-%m-%d %H:%M:%S") if rep_dt else None,
+                    "created_at": created_dt.strftime("%Y-%m-%d %H:%M:%S") if created_dt else None,
+                    "updated": updated_dt.strftime("%Y-%m-%d %H:%M:%S") if updated_dt else None,
+                    "date": date_value,
+                    "title": title,
+                    "directory": cwd,
+                    "provider": provider,
+                    "model_id": model_id,
+                    "model": f"{provider}/{model_id}",
+                    "chart_model_id": f"{provider}/{model_id}",
+                    "label": normalize_model(json.dumps({"id": model_id, "providerID": provider}))["label"],
+                    "sessions": 1,
+                    "messages": len(day_events),
+                    "tokens_input": input_tokens,
+                    "raw_tokens_input": raw_input_tokens,
+                    "tokens_output": output_tokens,
+                    "tokens_total": (input_tokens or 0) + (output_tokens or 0) if input_tokens is not None and output_tokens is not None else None,
+                    "tokens_effective_total": effective_token_total(
+                        (input_tokens or 0) + (output_tokens or 0) if input_tokens is not None and output_tokens is not None else None,
+                        cache_read,
+                        None,
+                    ),
+                    "cache_read": cache_read,
+                    "cache_write": None,
+                    "cache_write_available": False,
+                    "metrics_note": "Codex interval totals use timestamped rollout usage events inside the selected range (deltas/snapshots deduped; metadata-only parse). Cache write is unavailable.",
+                    "files_changed": None,
+                    "additions": None,
+                    "deletions": None,
+                })
     return records
 
 

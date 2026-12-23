@@ -16,7 +16,7 @@ import time
 from typing import Any
 
 from . import config as dashboard_config
-from .codex import aggregate_codex_models, codex_overview, codex_records
+from .codex import ROLLOUT_FRESHNESS_SECONDS, aggregate_codex_models, codex_overview, codex_records
 
 logger = logging.getLogger(__name__)
 
@@ -112,10 +112,24 @@ def _relative_bucket(days: int | None, start_ms: int | None, end_ms: int | None)
     return int(time.time() // 300)
 
 
+def rollout_freshness_bucket() -> int:
+    # Rollout appends don't touch the state DB, so bound how long any
+    # completed Codex result (fixed range or All Time included) can be reused.
+    return int(time.time() // ROLLOUT_FRESHNESS_SECONDS)
+
+
 def _job_key(days: int | None, start_ms: int | None, end_ms: int | None) -> tuple:
     # Include cheap state-db signatures so completed results don't go stale when
-    # Codex state changes. Rollout content is handled by #56 (incremental parsing).
-    return (days, start_ms, end_ms, _relative_bucket(days, start_ms, end_ms), _state_signature())
+    # Codex state changes, plus a bounded freshness bucket for rollout-only
+    # appends that leave the state DB untouched.
+    return (
+        days,
+        start_ms,
+        end_ms,
+        _relative_bucket(days, start_ms, end_ms),
+        rollout_freshness_bucket(),
+        _state_signature(),
+    )
 
 
 def _prune_locked(now: float, cooldown: float) -> None:
