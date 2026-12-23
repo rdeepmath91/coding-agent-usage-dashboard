@@ -867,11 +867,11 @@ def _classify_copy(source: str, scratch: str) -> int:
         # view below: the immutable read ignores it, so accepting here would
         # trust a WAL that was never classified (a foreign one can checkpoint
         # an unrelated page over an index).
-        if _any_sidecar_exists(source) and _readonly_schema_is_empty(source):
-            # An existing (even zero-length) WAL, SHM or journal beside an
-            # empty schema: an open would initialize the pair in place and
-            # rewrite or remove that sidecar, so report that instead of
-            # adopting it. The parent refuses whenever a sidecar exists.
+        if _readonly_schema_is_empty(source):
+            # A schema-empty main file: an open would initialize it in place,
+            # which is only safe with no sidecar at all. The parent needs the
+            # verdict even when no sidecar exists yet, because one can appear
+            # while it waits for the initialization lock.
             return _CHILD_INIT_EXIT
         return immutable
     if not (_sidecar_exists(source + "-wal") or pending_journal):
@@ -1797,10 +1797,6 @@ class CodexRolloutCache:
         self._entry_count = 0
         self._event_bytes = 0
         self._data_version_seen: int | None = None
-        # Set by the preflight when the main file's schema is empty (an open
-        # would initialize it in place): the locked recheck must then not
-        # accept a newly appeared empty WAL.
-        self._main_is_schema_empty = False
         self._open_guard: sqlite3.Connection | None = None
         # Set once initialization starts tightening permissions, so a later
         # refusal can put them back instead of leaving the cache half-secured.
@@ -1956,7 +1952,7 @@ class CodexRolloutCache:
                         return
                     verdict = "owned" if recovered else "foreign"
                     recovery_verified = bool(recovered)
-                if verdict != "owned":
+                if verdict not in ("owned", "owned-empty"):
                     # Never touch a file that is not this cache's database: no
                     # chmod, no journal change, no checkpoint of someone else's
                     # WAL, and no live open (closing one would checkpoint the WAL
@@ -2049,7 +2045,7 @@ class CodexRolloutCache:
                 # creates one there, so SQLite would initialize the pair and
                 # delete the WAL. The preflight already decided the schema, so
                 # no file is opened here.
-                empty_main = self._main_is_schema_empty
+                empty_main = verdict == "owned-empty"
                 allowed_new = {
                     "-wal": lambda value: value[3] == 0 and not empty_main,
                     "-shm": lambda value: True,
@@ -2528,9 +2524,13 @@ class CodexRolloutCache:
             # existing sidecar may belong to an unrelated empty database, so
             # only a sidecar-free file is adopted. This never opens the
             # database in the parent (closing a descriptor would release this
-            # process's SQLite locks on it).
-            self._main_is_schema_empty = True
-            return "owned" if not _any_sidecar_exists(str(self.path)) else "foreign"
+            # process's SQLite locks on it). The distinct verdict is memoized
+            # too, so a later call still knows a newly appeared sidecar must
+            # not be accepted.
+            if _any_sidecar_exists(str(self.path)):
+                return "foreign"
+            _PREFLIGHT_MEMO[memo_key] = "owned-empty"
+            return "owned-empty"
         if completed.returncode < 0:
             # Killed by a signal: no decision was made.
             return "foreign"
