@@ -1797,6 +1797,10 @@ class CodexRolloutCache:
         self._entry_count = 0
         self._event_bytes = 0
         self._data_version_seen: int | None = None
+        # Set by the preflight when the main file's schema is empty (an open
+        # would initialize it in place): the locked recheck must then not
+        # accept a newly appeared empty WAL.
+        self._main_is_schema_empty = False
         self._open_guard: sqlite3.Connection | None = None
         # Set once initialization starts tightening permissions, so a later
         # refusal can put them back instead of leaving the cache half-secured.
@@ -2038,7 +2042,18 @@ class CodexRolloutCache:
                 # an *empty* -wal. A nonempty -wal that was not there before is
                 # refused: nothing in this process creates one any more (the
                 # probe runs on a private copy), so it came from elsewhere.
-                allowed_new = {"-wal": lambda value: value[3] == 0, "-shm": lambda value: True}
+                #
+                # An empty -wal is only a harmless artifact when the main file
+                # carries our schema. Beside a schema-empty database it is the
+                # same ambiguous pair the preflight refuses: this process never
+                # creates one there, so SQLite would initialize the pair and
+                # delete the WAL. The preflight already decided the schema, so
+                # no file is opened here.
+                empty_main = self._main_is_schema_empty
+                allowed_new = {
+                    "-wal": lambda value: value[3] == 0 and not empty_main,
+                    "-shm": lambda value: True,
+                }
                 for key, old in before.items():
                     new = after.get(key)
                     old_present = old[1] is not None
@@ -2514,6 +2529,7 @@ class CodexRolloutCache:
             # only a sidecar-free file is adopted. This never opens the
             # database in the parent (closing a descriptor would release this
             # process's SQLite locks on it).
+            self._main_is_schema_empty = True
             return "owned" if not _any_sidecar_exists(str(self.path)) else "foreign"
         if completed.returncode < 0:
             # Killed by a signal: no decision was made.
