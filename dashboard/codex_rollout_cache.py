@@ -1416,28 +1416,46 @@ def _is_usage_fields(value: object) -> bool:
     return True
 
 
+def _validated_events(events: object) -> list[dict]:
+    """Keep only well-formed events from any parser path.
+
+    The same contract applies whether the events came from the cache, from a
+    fresh parse, or from a parse with the cache disabled: malformed entries
+    are dropped (their valid neighbours are kept) and token fields enter
+    downstream aggregation only with the bounds the cache already enforces.
+    """
+    if not isinstance(events, list):
+        return []
+    return [event for event in events if _is_cached_event(event)]
+
+
 def _is_cached_events(events: object) -> bool:
     """Check that decoded cache data matches the parser's event contract."""
     if not isinstance(events, list) or len(events) > MAX_CACHE_EVENTS_PER_ENTRY:
         return False
-    for event in events:
-        if type(event) is not dict or len(event) != len(_EVENT_FIELDS):
-            return False
-        if any(field not in event for field in _EVENT_FIELDS):
-            return False
-        timestamp = event["timestamp_ms"]
-        if timestamp is not None and (
-            type(timestamp) is not int or not 0 < timestamp <= MAX_TIMESTAMP_MS
-        ):
-            return False
-        if event["response_id"] is not None and not isinstance(event["response_id"], str):
-            return False
-        if not isinstance(event["kind"], str):
-            return False
-        if not _is_usage_fields(event["total"]) or not _is_usage_fields(event["delta"]):
-            return False
-        if event["total"] is None and event["delta"] is None:
-            return False
+    return all(_is_cached_event(event) for event in events)
+
+
+def _is_cached_event(event: object) -> bool:
+    """Check one event against the parser's event contract."""
+    if type(event) is not dict or len(event) != len(_EVENT_FIELDS):
+        return False
+    fields: dict = event
+    if any(field not in fields for field in _EVENT_FIELDS):
+        return False
+    timestamp = fields["timestamp_ms"]
+    if timestamp is not None and (
+        type(timestamp) is not int or not 0 < timestamp <= MAX_TIMESTAMP_MS
+    ):
+        return False
+    if fields["response_id"] is not None and not isinstance(fields["response_id"], str):
+        return False
+    if not isinstance(fields["kind"], str):
+        return False
+    if not _is_usage_fields(fields["total"]) or not _is_usage_fields(fields["delta"]):
+        return False
+    if fields["total"] is None and fields["delta"] is None:
+        return False
     return True
 
 
@@ -3115,7 +3133,7 @@ class CodexRolloutCache:
     @staticmethod
     def _parse_safely(path: str, parser: Callable[[str], list[dict]]) -> list[dict]:
         try:
-            return parser(path)
+            return _validated_events(parser(path))
         except (OSError, ValueError):
             return []
 
@@ -3265,10 +3283,15 @@ class CodexRolloutCache:
         except MemoryError:
             # Validating is part of the optional cache: on an allocation
             # failure keep the parsed events and cache nothing.
-            return events
+            return _validated_events(events)
         if not valid:
-            self._delete(cache_key)
-            return events
+            # Malformed entries never reach aggregation, but the valid
+            # neighbours are still worth caching: store exactly what we
+            # return, so a later warm read sees the same filtered events.
+            events = _validated_events(events)
+            if not events:
+                self._delete(cache_key, only_if_changed_since=signature)
+                return events
         try:
             current_signature = _file_signature(source_path)
         except (OSError, ValueError):

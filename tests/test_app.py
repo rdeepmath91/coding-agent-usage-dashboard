@@ -3363,11 +3363,19 @@ class DashboardApiTests(unittest.TestCase):
         cache_path.mkdir()
         rollout_path = Path(self.tmpdir.name) / "uncached-rollout.jsonl"
         rollout_path.write_text("fixture", encoding="utf-8")
+        usage = {"raw_input_tokens": 1, "output_tokens": 1, "cache_read_tokens": 0}
+        event = {
+            "timestamp_ms": 123,
+            "response_id": None,
+            "kind": "task_complete",
+            "total": usage,
+            "delta": usage,
+        }
 
         with dashboard_codex_rollout_cache.CodexRolloutCache(cache_path) as cache:
-            events = cache.get_or_parse(rollout_path, lambda _path: [{"timestamp_ms": 123}])
+            events = cache.get_or_parse(rollout_path, lambda _path: [event])
 
-        self.assertEqual(events, [{"timestamp_ms": 123}])
+        self.assertEqual(events, [event])
 
     def test_codex_rollout_cache_does_not_store_invalid_fresh_events(self):
         cache_path = Path(self.tmpdir.name) / "invalid-fresh-events.sqlite3"
@@ -3378,13 +3386,48 @@ class DashboardApiTests(unittest.TestCase):
         with dashboard_codex_rollout_cache.CodexRolloutCache(cache_path) as cache:
             result = cache.get_or_parse(rollout_path, lambda _path: invalid_events)
 
-        self.assertEqual(result, invalid_events)
+        self.assertEqual(result, [])
         conn = sqlite3.connect(cache_path)
         try:
             cached_count = conn.execute("SELECT COUNT(*) FROM rollout_usage").fetchone()[0]
         finally:
             conn.close()
         self.assertEqual(cached_count, 0)
+
+    def test_codex_rollout_cache_filters_invalid_events_on_every_path(self):
+        # Malformed events must never reach downstream aggregation, whether
+        # they come from a fresh parse (cached or not) or from the cache.
+        usage = {"raw_input_tokens": 1, "output_tokens": 2, "cache_read_tokens": 0}
+        good = {
+            "timestamp_ms": 123,
+            "response_id": None,
+            "kind": "task_complete",
+            "total": usage,
+            "delta": usage,
+        }
+        bad_token = dict(good, total={"raw_input_tokens": -5, "output_tokens": 2, "cache_read_tokens": 0})
+        bad_shape = {"timestamp_ms": 123}
+        mixed = [good, bad_token, bad_shape, good]
+
+        with dashboard_codex_rollout_cache.CodexRolloutCache(None) as disabled:
+            disabled_events = disabled.get_or_parse("rollout.jsonl", lambda _path: mixed)
+
+        cache_path = Path(self.tmpdir.name) / "mixed-events.sqlite3"
+        rollout_path = Path(self.tmpdir.name) / "mixed-events.jsonl"
+        rollout_path.write_text("fixture", encoding="utf-8")
+        with dashboard_codex_rollout_cache.CodexRolloutCache(cache_path) as cache:
+            fresh_events = cache.get_or_parse(rollout_path, lambda _path: mixed)
+        with dashboard_codex_rollout_cache.CodexRolloutCache(cache_path) as cache:
+            warm_events = cache.get_or_parse(
+                rollout_path, lambda _path: self.fail("warm hit must not parse")
+            )
+
+        for label, events in (
+            ("disabled", disabled_events),
+            ("fresh", fresh_events),
+            ("warm", warm_events),
+        ):
+            self.assertEqual(events, [good, good], label)
 
     @staticmethod
     def _codex_timestamp(timestamp_ms: int) -> str:
