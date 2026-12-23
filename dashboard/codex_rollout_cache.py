@@ -1830,17 +1830,19 @@ class CodexRolloutCache:
                 for suffix in ("-wal", "-shm", "-journal"):
                     sidecar = str(self.path) + suffix
                     try:
-                        sidecar_size = os.lstat(sidecar).st_size
+                        os.lstat(sidecar)
                     except FileNotFoundError:
                         continue
                     except OSError:
                         self.path = None
                         return
-                    if suffix != "-wal" or sidecar_size > 0:
-                        # Any -shm/-journal, even empty, and any nonempty WAL:
-                        # this file's ownership cannot be shown.
-                        self.path = None
-                        return
+                    # Any existing sidecar, even an empty one, means this
+                    # file's ownership cannot be shown: SQLite initializes
+                    # the pair and would rewrite (or delete) the sidecar,
+                    # so an empty main file beside an empty -wal is still
+                    # someone else's state, not a fresh cache.
+                    self.path = None
+                    return
             if not exists:
                 if not self._creation_is_safe():
                     return

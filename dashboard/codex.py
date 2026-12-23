@@ -37,13 +37,11 @@ def _safe_int(value, default: int | None = 0) -> int | None:
     if type(value) is bool:
         return default
     if type(value) is float:
-        # A token count is a whole number: a fractional value is malformed
-        # metadata, not something to truncate (int(-0.5) == 0 would turn an
-        # invalid count into a valid one, and int(1e12 + 0.5) would slip under
-        # the field cap).
-        if not value.is_integer():
-            return default
-        value = int(value)
+        # Token counts are JSON integers in a well-formed rollout. A float is
+        # never accepted, even a whole one: the JSON decoder rounds, so
+        # 1000000000000.00001 arrives as exactly 1e12 and would look valid,
+        # while int(-0.5) would turn an invalid count into 0.
+        return default
     try:
         return int(value)
     except (TypeError, ValueError, OverflowError):
