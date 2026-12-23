@@ -100,6 +100,10 @@ _CHILD_FUTURE_EXIT = 3
 _CHILD_RECOVERY_EXIT = 4
 # A child that could not decide (an I/O error, a lock): never memoized as foreign.
 _CHILD_INDETERMINATE_EXIT = 5
+# The schema is ours but empty: an open would initialize it in place. The
+# parent must then refuse if sidecars exist that the main file cannot own,
+# without ever opening the database itself.
+_CHILD_INIT_EXIT = 6
 # A hot-journal or WAL check copies the database; refuse anything implausibly
 # large. It must exceed MAX_CACHE_BYTES plus the largest sidecars: a cache at its
 # own limit is valid, and its WAL can legitimately be several times the main
@@ -901,6 +905,13 @@ def _classify_copy(source: str, scratch: str) -> int:
         # this rare path: a database with no pending WAL never reaches it.
         if _sidecar_exists(source + "-wal") and not _copy_is_intact(scratch):
             return 0
+        # An empty schema is "ours" only on the main file's word: a WAL can
+        # hold no cache schema at all while being valid SQLite, so the
+        # combined view is checked for an empty schema before it is adopted.
+        # Reported separately so the parent can refuse when the sidecars
+        # cannot be shown to belong to this cache.
+        if _copy_schema_is_empty(scratch):
+            return _CHILD_INIT_EXIT
         return live
     if needs_recovery:
         # A hot journal left by an interrupted write can only be rolled back by
@@ -962,6 +973,26 @@ def _copy_is_intact(scratch: str) -> bool:
         return bool(result) and str(result[0]) == "ok"
     except sqlite3.Error:
         return False
+    finally:
+        connection.close()
+
+
+def _copy_schema_is_empty(scratch: str) -> bool:
+    """Whether the combined schema of the private probe copy is empty.
+
+    A normal read-only view (WAL included): the copy is throwaway, so even a
+    chmod of a zero-length WAL affects nothing callers own. An unreadable copy
+    counts as empty so an ambiguous state is refused rather than adopted.
+    """
+    copy = Path(scratch, "probe.sqlite3")
+    try:
+        connection = sqlite3.connect(f"file:{quote(str(copy))}?mode=ro", uri=True, timeout=0.1)
+    except (sqlite3.Error, ValueError):
+        return True
+    try:
+        return _classify_schema(connection) == "empty"
+    except (sqlite3.Error, MemoryError):
+        return True
     finally:
         connection.close()
 
@@ -1865,15 +1896,6 @@ class CodexRolloutCache:
                 # checked, and SQLite would overwrite it.
                 shm_at_preflight = _stat_identity(str(self.path) + "-shm")
                 verdict = self._preflight()
-                if self._has_unowned_sidecars() and self._schema_would_be_initialized():
-                    # A schema-less database (perhaps already 4 KiB of header
-                    # and page) with any sidecar is not provably ours: a WAL
-                    # beside it may belong to an unrelated empty database, and
-                    # initializing here would rewrite the main file and remove
-                    # that WAL. An already-owned cache keeps its WAL/SHM, so
-                    # only a file that would be initialized is refused.
-                    self.path = None
-                    return
                 recovery_verified = False
                 if verdict == "recoverable":
                     # Our own interrupted write left a hot journal. SQLite can
@@ -2443,6 +2465,13 @@ class CodexRolloutCache:
             # The child could not decide (an I/O error, a lock): refusing now is
             # right, but remembering it would make the failure permanent.
             return "foreign"
+        if completed.returncode == _CHILD_INIT_EXIT:
+            # Ours, but empty: an open would initialize it in place. Only a
+            # sidecar-free file is adopted; a WAL-mode pair is not, since the
+            # WAL may belong to an unrelated empty database. This never opens
+            # the database in the parent (closing a descriptor would release
+            # this process's SQLite locks on it).
+            return "owned" if not self._has_unowned_sidecars() else "foreign"
         if completed.returncode < 0:
             # Killed by a signal: no decision was made.
             return "foreign"
@@ -2793,27 +2822,6 @@ class CodexRolloutCache:
         # last clean close, so leftovers are left to SQLite.
         return
 
-    def _schema_would_be_initialized(self) -> bool:
-        """Whether an open would initialize this file's schema in place.
-
-        A read-only, immutable view: it touches nothing and creates no
-        sidecar. An unreadable file counts as "would be initialized" so an
-        ambiguous state is refused rather than adopted.
-        """
-        assert self.path is not None
-        try:
-            connection = sqlite3.connect(
-                f"{self.path.as_uri()}?mode=ro&immutable=1", uri=True, timeout=0.1
-            )
-        except (sqlite3.Error, OSError, ValueError):
-            return True
-        try:
-            return _classify_schema(connection) == "empty"
-        except (sqlite3.Error, MemoryError):
-            return True
-        finally:
-            connection.close()
-
     def _has_unowned_sidecars(self) -> bool:
         """Whether sidecars exist that a schema-less main file cannot own.
 
@@ -2924,6 +2932,23 @@ class CodexRolloutCache:
             try:
                 os.close(descriptor)
             except OSError:
+                pass
+
+    def _release_memory(self) -> None:
+        """Drop the connection and its page cache to make room for a parse.
+
+        Used only when the cache itself hit MemoryError: closing the connection
+        frees the pages SQLite holds, so the direct parse has room to run. The
+        guard is deliberately kept: while it is open SQLite skips the
+        checkpoint-on-close, so closing here cannot change the database files.
+        Caching stays available for later calls.
+        """
+        connection = self._connection
+        self._connection = None
+        if connection is not None:
+            try:
+                connection.close()
+            except sqlite3.Error:
                 pass
 
     def _disable(self) -> None:
@@ -3262,7 +3287,11 @@ class CodexRolloutCache:
             return self._parse_safely(source_path, parser)
         except MemoryError:
             # A cache-only allocation failure must not disable the source: the
-            # rollout is still parsed directly (with caching kept for later).
+            # rollout is still parsed directly. The connection and its page
+            # cache are released first, or the direct parse can fail under the
+            # same memory pressure the cache just hit (closing touches no
+            # file: the guard handles that).
+            self._release_memory()
             return self._parse_safely(source_path, parser)
         if cached is not None and (type(cached[7]) is not int or cached[5] is None):
             # Malformed metadata or a payload whose real size disagrees with

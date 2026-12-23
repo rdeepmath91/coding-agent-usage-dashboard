@@ -152,6 +152,22 @@ def _extract_usage(obj: dict, payload: dict) -> tuple[dict | None, dict | None, 
     return None, None, None, ""
 
 
+def _timestamp_ms(value, default: int) -> int:
+    """Milliseconds from a SQLite timestamp column, rounding fractions.
+
+    Epoch seconds are often stored as REAL, so ``created_at * 1000`` is a
+    fractional millisecond. Milliseconds are the finest unit the dashboard
+    represents, so rounding keeps the timestamp instead of discarding it.
+    """
+    if type(value) is float:
+        try:
+            return int(round(value))
+        except (OverflowError, ValueError):
+            return default
+    result = _safe_int(value, default)
+    return default if result is None else result
+
+
 def _token_count(value):
     """A token count is a JSON integer: a float is never accepted.
 
@@ -769,8 +785,8 @@ def codex_records(
             model_id = row["model"] or "unknown"
             provider = row["model_provider"] or "unknown"
             provider, model_id = normalize_provider_model(provider, model_id)
-            created_ms = _safe_int(row["created_ms"], 0) or 0
-            updated_ms = _safe_int(row["updated_ms"], created_ms) or created_ms
+            created_ms = _timestamp_ms(row["created_ms"], 0) or 0
+            updated_ms = _timestamp_ms(row["updated_ms"], created_ms) or created_ms
             created_dt = datetime.datetime.fromtimestamp(created_ms / 1000) if created_ms else None
             updated_dt = datetime.datetime.fromtimestamp(updated_ms / 1000) if updated_ms else None
             thread_id = row["id"]
