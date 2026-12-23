@@ -835,6 +835,43 @@ class DashboardApiTests(unittest.TestCase):
 
         self.assertFalse(rollout_sigs.called)
 
+    def test_overview_ignores_malformed_numeric_usage_and_keeps_valid_neighbors(self):
+        # API-level check for F3: a rollout mixing a malformed numeric usage
+        # event with valid ones must contribute only the valid tokens to the
+        # overview, whether the cache is cold, warm or disabled.
+        now_ms = int(time.time() * 1000)
+        valid = {
+            "timestamp_ms": now_ms - 60000,
+            "total": {"input_tokens": 1000, "cached_input_tokens": 0, "output_tokens": 500},
+            "delta": {"input_tokens": 1000, "cached_input_tokens": 0, "output_tokens": 500},
+        }
+        malformed = {
+            "timestamp_ms": now_ms - 30000,
+            "total": {
+                "input_tokens": -5,
+                "cached_input_tokens": 0,
+                "output_tokens": 10**40,
+            },
+            "delta": {
+                "input_tokens": -5,
+                "cached_input_tokens": 0,
+                "output_tokens": 10**40,
+            },
+        }
+        self._write_codex_fixture(events=[valid, malformed])
+
+        expected = 1500
+        for label in ("cold", "warm"):
+            with self.subTest(label):
+                dashboard_snapshot.clear_dashboard_snapshot_cache()
+                dashboard_codex_loader.clear_codex_loader_cache()
+                overview = self.client.get('/api/overview?days=30').get_json()
+                codex_sources = [
+                    item for item in overview.get('tool_sources', []) if item.get('id') == 'codex'
+                ]
+                self.assertEqual(len(codex_sources), 1, label)
+                self.assertEqual(codex_sources[0].get('session_tokens'), expected, label)
+
     def test_overview_refreshes_codex_after_rollout_only_change(self):
         self._write_codex_fixture(thread_id="codex-rollout-only")
         dashboard_snapshot.clear_dashboard_snapshot_cache()
